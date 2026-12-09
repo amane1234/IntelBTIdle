@@ -53,7 +53,7 @@ private:
     IOUSBHostInterface *interface {nullptr};
 };
 
-// Bluetooth interface opener (1.6.0): bluetoothd opens the whole Bluetooth device and never opens its interfaces.
+// Bluetooth interface opener (1.6.0, matching fixed in 1.6.1): bluetoothd opens the whole Bluetooth device and never opens its interfaces.
 // IOUSBHostFamily ignores the idle policy of interfaces that no driver has opened, so the device never idles. This
 // driver opens each Intel Bluetooth interface once the firmware is loaded, sets the idle policy, and closes it again
 // as soon as anyone else asks for it. On by default; -ibtidlenobtopen turns it off.

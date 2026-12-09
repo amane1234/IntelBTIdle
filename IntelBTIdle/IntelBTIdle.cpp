@@ -34,7 +34,7 @@
 //  a pending read there doesn't keep it awake. The camera has no remote wakeup; status messages sent while it is
 //  suspended arrive after it resumes. The isochronous video pipe never gets a policy. -ibtidlenocam turns this off.
 //
-//  Bluetooth interface opener (1.6.0): see IntelBTIdleBTInterface at the end of this file.
+//  Bluetooth interface opener (1.6.0, matching fixed in 1.6.1): see IntelBTIdleBTInterface at the end of this file.
 //
 //  Idle diagnostics (1.5.0): routes IOUSBHostDevice::updateIdlePolicyGated to count how often the Bluetooth and camera
 //  devices recalculate their idle policy and what it returns, and lists which attached clients have each device open
@@ -139,6 +139,7 @@ static struct {
     uint32_t camIdleLastRet {0xFFFFFFFF};
     char btOpeners[160] {"not checked yet"};
     char camOpeners[160] {"not checked yet"};
+    uint32_t btIfProbes {0};
     uint32_t btIfOpened {0};
     uint32_t btIfYielded {0};
     char btIfLast[112] {"not matched"};
@@ -206,6 +207,7 @@ static void publishDiag()
     setNum("CamIdleLastRet", diag.camIdleLastRet, 32);
     setStr("BTDeviceOpeners", diag.btOpeners);
     setStr("CamDeviceOpeners", diag.camOpeners);
+    setNum("BTInterfaceProbes", diag.btIfProbes, 32);
     setNum("BTInterfacesOpened", diag.btIfOpened, 32);
     setNum("BTInterfaceYielded", diag.btIfYielded, 32);
     setStr("BTInterfaceLast", diag.btIfLast);
@@ -776,11 +778,34 @@ static void btIfLog(IOUSBHostInterface *interface, const char *what, IOReturn re
 
 IOService *IntelBTIdleBTInterface::probe(IOService *provider, SInt32 *score)
 {
+    // The personality matches every Bluetooth interface (class 0xE0, subclass 1, protocol 1), because IOUSBHostFamily
+    // does not accept idVendor + bInterfaceClass as a matching combination. Only Intel controllers are kept here.
+    diag.btIfProbes++;
+    IOUSBHostInterface *candidate = OSDynamicCast(IOUSBHostInterface, provider);
+    IOUSBHostDevice *device = candidate ? OSDynamicCast(IOUSBHostDevice, candidate->getProvider()) : nullptr;
+    const StandardUSB::DeviceDescriptor *deviceDescriptor = device ? device->getDeviceDescriptor() : nullptr;
+    const StandardUSB::InterfaceDescriptor *descriptor = candidate ? candidate->getInterfaceDescriptor() : nullptr;
+    unsigned number = descriptor ? descriptor->bInterfaceNumber : 0xFF;
+
     if (checkKernelArgument("-ibtidlenobtopen") || checkKernelArgument("-ibtidleoff") || idleTimeoutMs == 0) {
-        snprintf(diag.btIfLast, sizeof(diag.btIfLast), "disabled by boot-arg");
+        snprintf(diag.btIfLast, sizeof(diag.btIfLast), "if %u: disabled by boot-arg", number);
         publishDiag();
         return nullptr;
     }
+    if (!deviceDescriptor) {
+        snprintf(diag.btIfLast, sizeof(diag.btIfLast), "if %u: declined, no device descriptor", number);
+        publishDiag();
+        return nullptr;
+    }
+    uint16_t vendor = deviceDescriptor->idVendor;
+    uint16_t product = deviceDescriptor->idProduct;
+    if (vendor != VENDOR_USB_INTEL) {
+        snprintf(diag.btIfLast, sizeof(diag.btIfLast), "if %u: declined, not Intel (%04x:%04x)", number, vendor, product);
+        publishDiag();
+        return nullptr;
+    }
+    snprintf(diag.btIfLast, sizeof(diag.btIfLast), "if %u: probed (%04x:%04x)", number, vendor, product);
+    publishDiag();
     return IOService::probe(provider, score);
 }
 

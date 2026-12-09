@@ -63,7 +63,7 @@ The internal HD Camera (`3277:0003`) also gets the idle policy, on all of its in
 
 `bluetoothd` opens the whole Bluetooth device and never opens its interfaces. IOUSBHostFamily ignores the idle policy of interfaces that no driver has opened ("excluding those which have not been opened by a driver", `IOUSBHostFamily.h`), so the device never idles, whatever policy is set.
 
-IntelBTIdle therefore attaches a small driver to each Intel Bluetooth interface (vendor `0x8087`, interface class `0xE0`). It waits until IntelBluetoothFirmware has set `FirmwareLoaded`, because IntelBluetoothFirmware opens interface 0 itself during the upload, then opens the interface and sets the idle policy. If anyone else asks to open the interface, the driver closes it straight away and tries again later. After a wake, when the controller re-enumerates, it attaches again to the new interfaces. On by default; `-ibtidlenobtopen` turns it off.
+IntelBTIdle therefore attaches a small driver to each Intel Bluetooth interface. It matches the standard Bluetooth interface class (`0xE0`, subclass 1, protocol 1) and declines any device whose vendor isn't Intel (`0x8087`). Version 1.6.0 matched on vendor + class, which isn't a combination IOUSBHostFamily accepts (Apple QA1076), so it never attached; 1.6.1 fixes this. It waits until IntelBluetoothFirmware has set `FirmwareLoaded`, because IntelBluetoothFirmware opens interface 0 itself during the upload, then opens the interface and sets the idle policy. If anyone else asks to open the interface, the driver closes it straight away and tries again later. After a wake, when the controller re-enumerates, it attaches again to the new interfaces. On by default; `-ibtidlenobtopen` turns it off.
 
 ## Idle diagnostics (1.5.0)
 
@@ -121,6 +121,7 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `BTIdleUpdates` / `BTIdleLastRet` | how often the Bluetooth device recalculated its idle policy, and the last return code |
 | `CamIdleUpdates` / `CamIdleLastRet` | the same for the camera |
 | `BTDeviceOpeners` / `CamDeviceOpeners` | attached clients that have the whole device open: name (class) |
+| `BTInterfaceProbes` | Bluetooth interfaces macOS offered to the opener, Intel or not (1.6.1). 0 means it never matched. |
 | `BTInterfacesOpened` / `BTInterfaceYielded` / `BTInterfaceLast` | Bluetooth interfaces opened, times one was given up to another client, and the last event (1.6.0) |
 | `FwPMSkipReason` | `none (detached)`, or why it wasn't done (`IntelBluetoothFirmware not found`, `disabled by -ibtidlenopm`, ...) |
 

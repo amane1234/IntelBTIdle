@@ -47,8 +47,10 @@
 			<string>IOUSBHostInterface</string>
 			<key>bInterfaceClass</key>
 			<integer>224</integer>
-			<key>idVendor</key>
-			<integer>32903</integer>
+			<key>bInterfaceProtocol</key>
+			<integer>1</integer>
+			<key>bInterfaceSubClass</key>
+			<integer>1</integer>
 		</dict>
 		<key>IntelBTIdleGoodix</key>
 		<dict>
