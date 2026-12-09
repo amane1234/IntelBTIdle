@@ -28,6 +28,11 @@
 //  swallows "inhibit" requests made for an AppleUSBHostDeviceUserClient, together with the matching "permit" later,
 //  so IOUSBHostFamily's own bookkeeping never sees either. Boot-arg -ibtidlenoassert disables this step.
 //
+//  Camera (1.4.0): the internal HD Camera (3277:0003) gets the same idle policy on both interfaces (set when they are
+//  published, and re-applied when UVCAssistant opens a pipe), plus a pipe policy on its status interrupt IN (0x83) so
+//  a pending read there doesn't keep it awake. The camera has no remote wakeup; status messages sent while it is
+//  suspended arrive after it resumes. The isochronous video pipe never gets a policy. -ibtidlenocam turns this off.
+//
 //  Goodix test driver (1.3.0): see IntelBTIdleGoodix below. On by default, -ibtidlenogoodix turns it off.
 //
 //  Diagnostics (1.0.1): the plugin publishes its state as the "IntelBTIdle" dictionary on IOResources, so it can
@@ -59,8 +64,15 @@ static bool filterIdleAssertions = true;
 static IOLock *swallowLock = nullptr;
 static OSSet *swallowedServices = nullptr;   // services whose inhibit was swallowed and whose permit is still due
 
+// Camera idle policy (see header comment).
+static bool cameraIdle = true;
+static IONotifier *cameraNotifier = nullptr;
+
 #define VENDOR_USB_INTEL            0x8087
 #define kUSBWirelessControllerClass 0xE0
+#define VENDOR_CAMERA               0x3277
+#define PRODUCT_CAMERA              0x0003
+#define CAMERA_STATUS_PIPE          0x83
 
 static const char *pathIOUSBHostFamily[] {
     "/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily"
@@ -100,6 +112,12 @@ static struct {
     uint32_t idleAssertSwallowed {0};
     char lastIdleAssertion[112] {"none"};
     char goodixTest[96] {"not matched"};
+    uint32_t camInterfacesSeen {0};
+    uint32_t camInterfacePolicySet {0};
+    uint32_t camPipeOpens83 {0};
+    uint32_t camPipeOpensOther {0};
+    uint32_t camPipePolicySet {0};
+    char camLastResult[96] {"none"};
     char lastIntelPipe[96] {"none"};
     char lastSkipReason[96] {"none"};
     char lastResult[64] {"none"};
@@ -108,7 +126,7 @@ static struct {
 static void publishDiag()
 {
     IOService *resources = IOService::getResourceService();
-    OSDictionary *dict = OSDictionary::withCapacity(36);
+    OSDictionary *dict = OSDictionary::withCapacity(44);
     if (!resources || !dict) {
         OSSafeReleaseNULL(dict);
         return;
@@ -151,6 +169,12 @@ static void publishDiag()
     setNum("IdleAssertSwallowed", diag.idleAssertSwallowed, 32);
     setStr("LastIdleAssertion", diag.lastIdleAssertion);
     setStr("GoodixTest", diag.goodixTest);
+    setNum("CamInterfacesSeen", diag.camInterfacesSeen, 32);
+    setNum("CamInterfacePolicySet", diag.camInterfacePolicySet, 32);
+    setNum("CamPipeOpens83", diag.camPipeOpens83, 32);
+    setNum("CamPipeOpensOther", diag.camPipeOpensOther, 32);
+    setNum("CamPipePolicySet", diag.camPipePolicySet, 32);
+    setStr("CamLastResult", diag.camLastResult);
     setStr("LastIntelPipe", diag.lastIntelPipe);
     setStr("LastSkipReason", diag.lastSkipReason);
     setStr("LastResult", diag.lastResult);
@@ -228,6 +252,82 @@ static void detachFirmwareDriverPM(IOUSBHostDevice *device)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------------------------------------------
+
+static void cameraInterfacePolicy(IOUSBHostInterface *interface, const char *where)
+{
+    uint32_t before = interface->IOUSBHostInterface::getIdlePolicy();
+    if (before == idleTimeoutMs)
+        return;
+    IOReturn ret = interface->IOUSBHostInterface::setIdlePolicy(idleTimeoutMs);
+    const StandardUSB::InterfaceDescriptor *descriptor = interface->getInterfaceDescriptor();
+    snprintf(diag.camLastResult, sizeof(diag.camLastResult), "%s: if %u policy %u -> %u ms: 0x%x", where,
+             descriptor ? descriptor->bInterfaceNumber : 0xFF, before, idleTimeoutMs, ret);
+    if (ret == kIOReturnSuccess) {
+        diag.camInterfacePolicySet++;
+        interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
+    }
+}
+
+static bool cameraInterfacePublished(void *, void *, IOService *service, IONotifier *)
+{
+    IOUSBHostInterface *interface = OSDynamicCast(IOUSBHostInterface, service);
+    if (interface) {
+        diag.camInterfacesSeen++;
+        cameraInterfacePolicy(interface, "publish");
+        publishDiag();
+    }
+    return true;
+}
+
+static void cameraPipeOpened(IOUSBHostInterface *interface, void *pipe, uint8_t address)
+{
+    if (address == CAMERA_STATUS_PIPE)
+        diag.camPipeOpens83++;
+    else
+        diag.camPipeOpensOther++;
+
+    cameraInterfacePolicy(interface, "pipe open");
+
+    // Only the status interrupt IN pipe gets a pipe policy. The video pipe is isochronous, and IOUSBHostFamily
+    // never idles isochronous pipes anyway.
+    if (address != CAMERA_STATUS_PIPE)
+        return;
+    IOUSBHostPipe *hostPipe = static_cast<IOUSBHostPipe *>(pipe);
+    uint32_t before = hostPipe->IOUSBHostPipe::getIdlePolicy();
+    if (before == idleTimeoutMs)
+        return;
+    IOReturn ret = hostPipe->IOUSBHostPipe::setIdlePolicy(idleTimeoutMs);
+    snprintf(diag.camLastResult, sizeof(diag.camLastResult), "pipe 0x83 policy %u -> %u ms: 0x%x", before,
+             idleTimeoutMs, ret);
+    if (ret == kIOReturnSuccess)
+        diag.camPipePolicySet++;
+}
+
+static void registerCameraNotification()
+{
+    OSDictionary *matching = IOService::serviceMatching("IOUSBHostInterface");
+    if (!matching) {
+        snprintf(diag.camLastResult, sizeof(diag.camLastResult), "no matching dictionary");
+        return;
+    }
+    OSNumber *vendor = OSNumber::withNumber(VENDOR_CAMERA, 32);
+    OSNumber *product = OSNumber::withNumber(PRODUCT_CAMERA, 32);
+    if (vendor && product) {
+        matching->setObject("idVendor", vendor);
+        matching->setObject("idProduct", product);
+        cameraNotifier = IOService::addMatchingNotification(gIOFirstPublishNotification, matching,
+                                                            cameraInterfacePublished, nullptr, nullptr);
+    }
+    OSSafeReleaseNULL(vendor);
+    OSSafeReleaseNULL(product);
+    matching->release();
+    if (!cameraNotifier)
+        snprintf(diag.camLastResult, sizeof(diag.camLastResult), "notification not installed");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 
 void IntelBTIdlePlugin::init()
 {
@@ -255,6 +355,12 @@ void IntelBTIdlePlugin::init()
     if (idleTimeoutMs == 0) {
         skip("disabled by ibtidle=0");
         return;
+    }
+    if (checkKernelArgument("-ibtidlenocam")) {
+        cameraIdle = false;
+        snprintf(diag.camLastResult, sizeof(diag.camLastResult), "disabled by -ibtidlenocam");
+    } else {
+        registerCameraNotification();
     }
     publishDiag();
     lilu.onKextLoadForce(&kextIOUSBHostFamily, 1,
@@ -370,7 +476,13 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
         return;
 
     const StandardUSB::DeviceDescriptor *deviceDescriptor = device->getDeviceDescriptor();
-    if (!deviceDescriptor || deviceDescriptor->idVendor != VENDOR_USB_INTEL)
+    if (!deviceDescriptor)
+        return;
+    if (cameraIdle && deviceDescriptor->idVendor == VENDOR_CAMERA && deviceDescriptor->idProduct == PRODUCT_CAMERA) {
+        cameraPipeOpened(interface, pipe, address);
+        return;
+    }
+    if (deviceDescriptor->idVendor != VENDOR_USB_INTEL)
         return;
 
     // From here on, every pipe opened on an Intel USB device is counted and described.

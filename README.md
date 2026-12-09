@@ -44,6 +44,7 @@ In OpenCore, add it under Kernel → Add **after** Lilu and IntelBluetoothFirmwa
 | Boot-arg | Effect |
 |---|---|
 | `ibtidle=<ms>` | Idle timeout in milliseconds. Default `2000`. `ibtidle=0` disables the hook. |
+| `-ibtidlenocam` | Leaves the internal camera alone (1.4.0). |
 | `-ibtidlenogoodix` | Turns off the Goodix test driver (1.3.0). |
 | `-ibtidlenoassert` | Doesn't filter `bluetoothd`'s idle inhibit (1.2.0). |
 | `-ibtidlenopm` | Keeps the idle policies but doesn't take IntelBluetoothFirmware out of the power tree. |
@@ -52,6 +53,10 @@ In OpenCore, add it under Kernel → Add **after** Lilu and IntelBluetoothFirmwa
 | `-ibtidlebeta` | Allows loading on macOS newer than Tahoe. |
 
 Avoid very short timeouts. PR #3 reports that at 50 ms the controller suspended hundreds of times per minute, and after about 1000 cycles its firmware stopped requesting remote wakeup.
+
+## Internal camera (1.4.0)
+
+The internal HD Camera (`3277:0003`) also gets the idle policy, on both of its interfaces. Apple's UVCAssistant keeps them open even when no app uses the camera, so the policy counts. Its status interrupt IN pipe (`0x83`) also gets a pipe policy, so a waiting read there doesn't keep it awake. The camera has no remote wakeup, so status messages sent while it's suspended arrive once it resumes. Starting video always begins with requests from the Mac, which wake it first. The isochronous video pipe never gets a policy. `-ibtidlenocam` turns this off.
 
 ## Goodix test driver (1.3.0)
 
@@ -98,6 +103,9 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `IdleAssertCalls` | idle assertions made on the Intel Bluetooth device |
 | `IdleAssertSwallowed` | how many of them were swallowed (inhibits plus their matching permits) |
 | `LastIdleAssertion` | the last one: caller class, inhibit or permit, passed or swallowed |
+| `CamInterfacesSeen` / `CamInterfacePolicySet` | camera interfaces seen, and how often their policy was set |
+| `CamPipeOpens83` / `CamPipeOpensOther` / `CamPipePolicySet` | camera pipe opens (status pipe / other), and status-pipe policies set |
+| `CamLastResult` | the last camera policy change and its return code |
 | `FwPMSkipReason` | `none (detached)`, or why it wasn't done (`IntelBluetoothFirmware not found`, `disabled by -ibtidlenopm`, ...) |
 
 ## Credits and license
