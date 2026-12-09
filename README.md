@@ -44,6 +44,7 @@ In OpenCore, add it under Kernel → Add **after** Lilu and IntelBluetoothFirmwa
 | Boot-arg | Effect |
 |---|---|
 | `ibtidle=<ms>` | Idle timeout in milliseconds. Default `2000`. `ibtidle=0` disables the hook. |
+| `-ibtidlenogoodix` | Turns off the Goodix test driver (1.3.0). |
 | `-ibtidlenoassert` | Doesn't filter `bluetoothd`'s idle inhibit (1.2.0). |
 | `-ibtidlenopm` | Keeps the idle policies but doesn't take IntelBluetoothFirmware out of the power tree. |
 | `-ibtidleoff` | Disables the plugin (Lilu standard). |
@@ -51,6 +52,12 @@ In OpenCore, add it under Kernel → Add **after** Lilu and IntelBluetoothFirmwa
 | `-ibtidlebeta` | Allows loading on macOS newer than Tahoe. |
 
 Avoid very short timeouts. PR #3 reports that at 50 ms the controller suspended hundreds of times per minute, and after about 1000 cycles its firmware stopped requesting remote wakeup.
+
+## Goodix test driver (1.3.0)
+
+A test, not a feature. It claims interface 0 of the Goodix fingerprint reader (`27c6:5125`), which has no driver and no traffic, opens it and gives it the same idle policy. If even that device never suspends, devices on this USB controller can't idle-suspend under macOS at all.
+
+It's on by default; `-ibtidlenogoodix` turns it off. While it's active, the reader is claimed, so fingerprint software can't use it. The result is shown as `GoodixTest` in the diagnostics dictionary.
 
 ## Checking that it works
 

@@ -28,6 +28,8 @@
 //  swallows "inhibit" requests made for an AppleUSBHostDeviceUserClient, together with the matching "permit" later,
 //  so IOUSBHostFamily's own bookkeeping never sees either. Boot-arg -ibtidlenoassert disables this step.
 //
+//  Goodix test driver (1.3.0): see IntelBTIdleGoodix below. On by default, -ibtidlenogoodix turns it off.
+//
 //  Diagnostics (1.0.1): the plugin publishes its state as the "IntelBTIdle" dictionary on IOResources, so it can
 //  be read with `ioreg -rc IOResources -w0 -d1 | grep IntelBTIdle` even when early boot logs are lost.
 //
@@ -97,6 +99,7 @@ static struct {
     uint32_t idleAssertCalls {0};
     uint32_t idleAssertSwallowed {0};
     char lastIdleAssertion[112] {"none"};
+    char goodixTest[96] {"not matched"};
     char lastIntelPipe[96] {"none"};
     char lastSkipReason[96] {"none"};
     char lastResult[64] {"none"};
@@ -105,7 +108,7 @@ static struct {
 static void publishDiag()
 {
     IOService *resources = IOService::getResourceService();
-    OSDictionary *dict = OSDictionary::withCapacity(34);
+    OSDictionary *dict = OSDictionary::withCapacity(36);
     if (!resources || !dict) {
         OSSafeReleaseNULL(dict);
         return;
@@ -147,6 +150,7 @@ static void publishDiag()
     setNum("IdleAssertCalls", diag.idleAssertCalls, 32);
     setNum("IdleAssertSwallowed", diag.idleAssertSwallowed, 32);
     setStr("LastIdleAssertion", diag.lastIdleAssertion);
+    setStr("GoodixTest", diag.goodixTest);
     setStr("LastIntelPipe", diag.lastIntelPipe);
     setStr("LastSkipReason", diag.lastSkipReason);
     setStr("LastResult", diag.lastResult);
@@ -447,4 +451,65 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
     } else {
         skip("setIdlePolicy returned an error, see LastResult");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Goodix test driver
+// ---------------------------------------------------------------------------------------------------------------
+
+OSDefineMetaClassAndStructors(IntelBTIdleGoodix, IOService)
+
+IOService *IntelBTIdleGoodix::probe(IOService *provider, SInt32 *score)
+{
+    if (checkKernelArgument("-ibtidlenogoodix") || checkKernelArgument("-ibtidleoff") || idleTimeoutMs == 0) {
+        snprintf(diag.goodixTest, sizeof(diag.goodixTest), "disabled by boot-arg");
+        publishDiag();
+        return nullptr;
+    }
+    return IOService::probe(provider, score);
+}
+
+bool IntelBTIdleGoodix::start(IOService *provider)
+{
+    if (!IOService::start(provider))
+        return false;
+
+    interface = OSDynamicCast(IOUSBHostInterface, provider);
+    if (!interface) {
+        snprintf(diag.goodixTest, sizeof(diag.goodixTest), "provider is not an interface");
+        publishDiag();
+        return false;
+    }
+
+    // IOUSBHostFamily ignores interfaces that no driver has opened when it works out the device's idle policy,
+    // so the interface has to be opened for the policy to count.
+    if (!interface->open(this)) {
+        snprintf(diag.goodixTest, sizeof(diag.goodixTest), "could not open interface 0");
+        interface = nullptr;
+        publishDiag();
+        return false;
+    }
+
+    IOReturn ret = interface->setIdlePolicy(idleTimeoutMs);
+    snprintf(diag.goodixTest, sizeof(diag.goodixTest), "interface 0 opened, idle policy %u ms: 0x%x", idleTimeoutMs, ret);
+    if (ret == kIOReturnSuccess)
+        interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
+    SYSLOG(DRV_NAME, "goodix test: %s", diag.goodixTest);
+    publishDiag();
+    return true;
+}
+
+bool IntelBTIdleGoodix::willTerminate(IOService *provider, IOOptionBits options)
+{
+    if (interface && interface->isOpen(this))
+        interface->close(this);
+    return IOService::willTerminate(provider, options);
+}
+
+void IntelBTIdleGoodix::stop(IOService *provider)
+{
+    if (interface && interface->isOpen(this))
+        interface->close(this);
+    interface = nullptr;
+    IOService::stop(provider);
 }

@@ -34,4 +34,20 @@ private:
     mach_vm_address_t orgIdleAssertion {};
 };
 
+// Test driver (1.3.0): claims interface 0 of the Goodix fingerprint reader (27c6:5125), which has no driver and no
+// traffic, and gives it an idle policy. It shows whether devices on this USB controller can idle-suspend at all.
+// On by default; boot-arg -ibtidlenogoodix turns it off.
+class IntelBTIdleGoodix : public IOService {
+    OSDeclareDefaultStructors(IntelBTIdleGoodix)
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
+
+private:
+    IOUSBHostInterface *interface {nullptr};
+};
+
 #endif /* IntelBTIdle_hpp */
