@@ -13,6 +13,7 @@
 #define IntelBTIdle_hpp
 
 #include <Headers/kern_patcher.hpp>
+#include <kern/thread_call.h>
 
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <IOKit/usb/IOUSBHostInterface.h>
@@ -50,6 +51,33 @@ public:
 
 private:
     IOUSBHostInterface *interface {nullptr};
+};
+
+// Bluetooth interface opener (1.6.0): bluetoothd opens the whole Bluetooth device and never opens its interfaces.
+// IOUSBHostFamily ignores the idle policy of interfaces that no driver has opened, so the device never idles. This
+// driver opens each Intel Bluetooth interface once the firmware is loaded, sets the idle policy, and closes it again
+// as soon as anyone else asks for it. On by default; -ibtidlenobtopen turns it off.
+class IntelBTIdleBTInterface : public IOService {
+    OSDeclareDefaultStructors(IntelBTIdleBTInterface)
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
+    IOReturn message(UInt32 type, IOService *provider, void *argument) override;
+
+private:
+    static void tryOpenThunk(thread_call_param_t self, thread_call_param_t);
+    void tryOpen();
+    void schedule(uint32_t seconds);
+    void closeInterface();
+
+    IOUSBHostInterface *interface {nullptr};
+    thread_call_t retryCall {nullptr};
+    IOLock *lock {nullptr};
+    bool terminating {false};
+    uint32_t tries {0};
 };
 
 #endif /* IntelBTIdle_hpp */

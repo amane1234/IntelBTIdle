@@ -44,6 +44,7 @@ In OpenCore, add it under Kernel → Add **after** Lilu and IntelBluetoothFirmwa
 | Boot-arg | Effect |
 |---|---|
 | `ibtidle=<ms>` | Idle timeout in milliseconds. Default `2000`. `ibtidle=0` disables the hook. |
+| `-ibtidlenobtopen` | Doesn't open the Bluetooth interfaces (1.6.0). |
 | `-ibtidlenocam` | Leaves the internal camera alone (1.4.0). |
 | `-ibtidlenogoodix` | Turns off the Goodix test driver (1.3.0). |
 | `-ibtidlenoassert` | Doesn't filter `bluetoothd`'s idle inhibit (1.2.0). |
@@ -57,6 +58,12 @@ Avoid very short timeouts. PR #3 reports that at 50 ms the controller suspended 
 ## Internal camera (1.4.0)
 
 The internal HD Camera (`3277:0003`) also gets the idle policy, on all of its interfaces, as soon as any of its pipes is opened. UVCAssistant opens the status pipe at boot, so this happens right after boot. Before 1.4.1, the video interface only got its policy once the camera had been used. Apple's UVCAssistant keeps them open even when no app uses the camera, so the policy counts. Its status interrupt IN pipe (`0x83`) also gets a pipe policy, so a waiting read there doesn't keep it awake. The camera has no remote wakeup, so status messages sent while it's suspended arrive once it resumes. Starting video always begins with requests from the Mac, which wake it first. The isochronous video pipe never gets a policy. `-ibtidlenocam` turns this off.
+
+## Bluetooth interface opener (1.6.0)
+
+`bluetoothd` opens the whole Bluetooth device and never opens its interfaces. IOUSBHostFamily ignores the idle policy of interfaces that no driver has opened ("excluding those which have not been opened by a driver", `IOUSBHostFamily.h`), so the device never idles, whatever policy is set.
+
+IntelBTIdle therefore attaches a small driver to each Intel Bluetooth interface (vendor `0x8087`, interface class `0xE0`). It waits until IntelBluetoothFirmware has set `FirmwareLoaded`, because IntelBluetoothFirmware opens interface 0 itself during the upload, then opens the interface and sets the idle policy. If anyone else asks to open the interface, the driver closes it straight away and tries again later. After a wake, when the controller re-enumerates, it attaches again to the new interfaces. On by default; `-ibtidlenobtopen` turns it off.
 
 ## Idle diagnostics (1.5.0)
 
@@ -114,6 +121,7 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `BTIdleUpdates` / `BTIdleLastRet` | how often the Bluetooth device recalculated its idle policy, and the last return code |
 | `CamIdleUpdates` / `CamIdleLastRet` | the same for the camera |
 | `BTDeviceOpeners` / `CamDeviceOpeners` | attached clients that have the whole device open: name (class) |
+| `BTInterfacesOpened` / `BTInterfaceYielded` / `BTInterfaceLast` | Bluetooth interfaces opened, times one was given up to another client, and the last event (1.6.0) |
 | `FwPMSkipReason` | `none (detached)`, or why it wasn't done (`IntelBluetoothFirmware not found`, `disabled by -ibtidlenopm`, ...) |
 
 ## Credits and license

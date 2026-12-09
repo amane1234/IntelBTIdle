@@ -35,6 +35,21 @@
 			<key>IOResourceMatch</key>
 			<string>IOKit</string>
 		</dict>
+		<key>IntelBTIdleBTInterface</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+			<key>IOClass</key>
+			<string>IntelBTIdleBTInterface</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostInterface</string>
+			<key>bInterfaceClass</key>
+			<integer>224</integer>
+			<key>idVendor</key>
+			<integer>32903</integer>
+		</dict>
 		<key>IntelBTIdleGoodix</key>
 		<dict>
 			<key>CFBundleIdentifier</key>

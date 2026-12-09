@@ -34,6 +34,8 @@
 //  a pending read there doesn't keep it awake. The camera has no remote wakeup; status messages sent while it is
 //  suspended arrive after it resumes. The isochronous video pipe never gets a policy. -ibtidlenocam turns this off.
 //
+//  Bluetooth interface opener (1.6.0): see IntelBTIdleBTInterface at the end of this file.
+//
 //  Idle diagnostics (1.5.0): routes IOUSBHostDevice::updateIdlePolicyGated to count how often the Bluetooth and camera
 //  devices recalculate their idle policy and what it returns, and lists which attached clients have each device open
 //  (checked with isOpen() from a thread call, at most once a second). No behaviour changes.
@@ -137,6 +139,9 @@ static struct {
     uint32_t camIdleLastRet {0xFFFFFFFF};
     char btOpeners[160] {"not checked yet"};
     char camOpeners[160] {"not checked yet"};
+    uint32_t btIfOpened {0};
+    uint32_t btIfYielded {0};
+    char btIfLast[112] {"not matched"};
     char lastIntelPipe[96] {"none"};
     char lastSkipReason[96] {"none"};
     char lastResult[64] {"none"};
@@ -145,7 +150,7 @@ static struct {
 static void publishDiag()
 {
     IOService *resources = IOService::getResourceService();
-    OSDictionary *dict = OSDictionary::withCapacity(54);
+    OSDictionary *dict = OSDictionary::withCapacity(60);
     if (!resources || !dict) {
         OSSafeReleaseNULL(dict);
         return;
@@ -201,6 +206,9 @@ static void publishDiag()
     setNum("CamIdleLastRet", diag.camIdleLastRet, 32);
     setStr("BTDeviceOpeners", diag.btOpeners);
     setStr("CamDeviceOpeners", diag.camOpeners);
+    setNum("BTInterfacesOpened", diag.btIfOpened, 32);
+    setNum("BTInterfaceYielded", diag.btIfYielded, 32);
+    setStr("BTInterfaceLast", diag.btIfLast);
     setStr("LastIntelPipe", diag.lastIntelPipe);
     setStr("LastSkipReason", diag.lastSkipReason);
     setStr("LastResult", diag.lastResult);
@@ -749,5 +757,149 @@ void IntelBTIdleGoodix::stop(IOService *provider)
     if (interface && interface->isOpen(this))
         interface->close(this);
     interface = nullptr;
+    IOService::stop(provider);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bluetooth interface opener
+// ---------------------------------------------------------------------------------------------------------------
+
+OSDefineMetaClassAndStructors(IntelBTIdleBTInterface, IOService)
+
+static void btIfLog(IOUSBHostInterface *interface, const char *what, IOReturn ret = kIOReturnSuccess)
+{
+    const StandardUSB::InterfaceDescriptor *descriptor = interface ? interface->getInterfaceDescriptor() : nullptr;
+    snprintf(diag.btIfLast, sizeof(diag.btIfLast), "if %u: %s (0x%x)", descriptor ? descriptor->bInterfaceNumber : 0xFF,
+             what, ret);
+    publishDiag();
+}
+
+IOService *IntelBTIdleBTInterface::probe(IOService *provider, SInt32 *score)
+{
+    if (checkKernelArgument("-ibtidlenobtopen") || checkKernelArgument("-ibtidleoff") || idleTimeoutMs == 0) {
+        snprintf(diag.btIfLast, sizeof(diag.btIfLast), "disabled by boot-arg");
+        publishDiag();
+        return nullptr;
+    }
+    return IOService::probe(provider, score);
+}
+
+bool IntelBTIdleBTInterface::start(IOService *provider)
+{
+    if (!IOService::start(provider))
+        return false;
+    interface = OSDynamicCast(IOUSBHostInterface, provider);
+    lock = IOLockAlloc();
+    retryCall = thread_call_allocate(tryOpenThunk, this);
+    if (!interface || !lock || !retryCall) {
+        if (retryCall) { thread_call_free(retryCall); retryCall = nullptr; }
+        if (lock) { IOLockFree(lock); lock = nullptr; }
+        interface = nullptr;
+        return false;
+    }
+    btIfLog(interface, "matched, waiting for firmware");
+    // Never open from start(): IntelBluetoothFirmware opens interface 0 itself while it uploads the firmware.
+    schedule(1);
+    return true;
+}
+
+void IntelBTIdleBTInterface::schedule(uint32_t seconds)
+{
+    IOLockLock(lock);
+    bool skip = terminating;
+    IOLockUnlock(lock);
+    if (skip)
+        return;
+    uint64_t deadline;
+    clock_interval_to_deadline(seconds, kSecondScale, &deadline);
+    thread_call_enter_delayed(retryCall, deadline);
+}
+
+void IntelBTIdleBTInterface::tryOpenThunk(thread_call_param_t self, thread_call_param_t)
+{
+    static_cast<IntelBTIdleBTInterface *>(self)->tryOpen();
+}
+
+void IntelBTIdleBTInterface::tryOpen()
+{
+    IOLockLock(lock);
+    bool skip = terminating;
+    IOLockUnlock(lock);
+    if (skip || !interface)
+        return;
+    if (interface->isOpen(this))
+        return;
+
+    IOUSBHostDevice *device = OSDynamicCast(IOUSBHostDevice, interface->getProvider());
+    OSBoolean *loaded = device ? OSDynamicCast(OSBoolean, device->getProperty("FirmwareLoaded")) : nullptr;
+    if (!loaded || !loaded->isTrue()) {
+        // Keep waiting for the firmware for about two minutes, then slow down.
+        tries++;
+        schedule(tries < 120 ? 1 : 10);
+        return;
+    }
+
+    if (!interface->open(this)) {
+        // Someone else has it open (e.g. an audio call on interface 1). Try again later.
+        btIfLog(interface, "busy, will retry");
+        schedule(10);
+        return;
+    }
+
+    IOReturn ret = interface->setIdlePolicy(idleTimeoutMs);
+    if (ret == kIOReturnSuccess)
+        interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
+    diag.btIfOpened++;
+    btIfLog(interface, "opened, idle policy set", ret);
+}
+
+void IntelBTIdleBTInterface::closeInterface()
+{
+    if (interface && interface->isOpen(this))
+        interface->close(this);
+}
+
+IOReturn IntelBTIdleBTInterface::message(UInt32 type, IOService *provider, void *argument)
+{
+    if (type == kIOMessageServiceIsRequestingClose && provider == interface) {
+        // Someone else needs this interface: give it up straight away, and try again later.
+        closeInterface();
+        diag.btIfYielded++;
+        btIfLog(interface, "yielded to another client");
+        schedule(10);
+        return kIOReturnSuccess;
+    }
+    return IOService::message(type, provider, argument);
+}
+
+bool IntelBTIdleBTInterface::willTerminate(IOService *provider, IOOptionBits options)
+{
+    IOLockLock(lock);
+    terminating = true;
+    IOLockUnlock(lock);
+    if (retryCall)
+        thread_call_cancel_wait(retryCall);
+    closeInterface();
+    return IOService::willTerminate(provider, options);
+}
+
+void IntelBTIdleBTInterface::stop(IOService *provider)
+{
+    if (lock) {
+        IOLockLock(lock);
+        terminating = true;
+        IOLockUnlock(lock);
+    }
+    if (retryCall) {
+        thread_call_cancel_wait(retryCall);
+        thread_call_free(retryCall);
+        retryCall = nullptr;
+    }
+    closeInterface();
+    interface = nullptr;
+    if (lock) {
+        IOLockFree(lock);
+        lock = nullptr;
+    }
     IOService::stop(provider);
 }
