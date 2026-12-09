@@ -34,6 +34,10 @@
 //  a pending read there doesn't keep it awake. The camera has no remote wakeup; status messages sent while it is
 //  suspended arrive after it resumes. The isochronous video pipe never gets a policy. -ibtidlenocam turns this off.
 //
+//  Idle diagnostics (1.5.0): routes IOUSBHostDevice::updateIdlePolicyGated to count how often the Bluetooth and camera
+//  devices recalculate their idle policy and what it returns, and lists which attached clients have each device open
+//  (checked with isOpen() from a thread call, at most once a second). No behaviour changes.
+//
 //  Goodix test driver (1.3.0): see IntelBTIdleGoodix below. On by default, -ibtidlenogoodix turns it off.
 //
 //  Diagnostics (1.0.1): the plugin publishes its state as the "IntelBTIdle" dictionary on IOResources, so it can
@@ -67,6 +71,14 @@ static OSSet *swallowedServices = nullptr;   // services whose inhibit was swall
 
 // Camera idle policy (see header comment).
 static bool cameraIdle = true;
+
+// Idle diagnostics (1.5.0): the Bluetooth and camera device objects last seen (retained), and a thread call that lists
+// which clients have them open.
+static IOLock *watchLock = nullptr;
+static IOUSBHostDevice *watchBT = nullptr;
+static IOUSBHostDevice *watchCam = nullptr;
+static thread_call_t openersCall = nullptr;
+static volatile bool openersScheduled = false;
 
 #define VENDOR_USB_INTEL            0x8087
 #define kUSBWirelessControllerClass 0xE0
@@ -117,6 +129,14 @@ static struct {
     uint32_t camPipeOpensOther {0};
     uint32_t camPipePolicySet {0};
     char camLastResult[96] {"none"};
+    bool updateHookRouted {false};
+    int updateRouteError {-1};
+    uint32_t btIdleUpdates {0};
+    uint32_t btIdleLastRet {0xFFFFFFFF};
+    uint32_t camIdleUpdates {0};
+    uint32_t camIdleLastRet {0xFFFFFFFF};
+    char btOpeners[160] {"not checked yet"};
+    char camOpeners[160] {"not checked yet"};
     char lastIntelPipe[96] {"none"};
     char lastSkipReason[96] {"none"};
     char lastResult[64] {"none"};
@@ -125,7 +145,7 @@ static struct {
 static void publishDiag()
 {
     IOService *resources = IOService::getResourceService();
-    OSDictionary *dict = OSDictionary::withCapacity(44);
+    OSDictionary *dict = OSDictionary::withCapacity(54);
     if (!resources || !dict) {
         OSSafeReleaseNULL(dict);
         return;
@@ -173,6 +193,14 @@ static void publishDiag()
     setNum("CamPipeOpensOther", diag.camPipeOpensOther, 32);
     setNum("CamPipePolicySet", diag.camPipePolicySet, 32);
     setStr("CamLastResult", diag.camLastResult);
+    dict->setObject("UpdateHookRouted", diag.updateHookRouted ? kOSBooleanTrue : kOSBooleanFalse);
+    setNum("UpdateRouteError", static_cast<unsigned long long>(static_cast<long long>(diag.updateRouteError)), 32);
+    setNum("BTIdleUpdates", diag.btIdleUpdates, 32);
+    setNum("BTIdleLastRet", diag.btIdleLastRet, 32);
+    setNum("CamIdleUpdates", diag.camIdleUpdates, 32);
+    setNum("CamIdleLastRet", diag.camIdleLastRet, 32);
+    setStr("BTDeviceOpeners", diag.btOpeners);
+    setStr("CamDeviceOpeners", diag.camOpeners);
     setStr("LastIntelPipe", diag.lastIntelPipe);
     setStr("LastSkipReason", diag.lastSkipReason);
     setStr("LastResult", diag.lastResult);
@@ -246,6 +274,87 @@ static void detachFirmwareDriverPM(IOUSBHostDevice *device)
         device->removeProperty("IntelBTIdleFwPMDetached");
         firmwareDriver->release();
         snprintf(diag.fwPMSkipReason, sizeof(diag.fwPMSkipReason), "busy, will retry");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Idle diagnostics: device openers
+// ---------------------------------------------------------------------------------------------------------------
+
+enum WatchKind { WatchNone, WatchBluetooth, WatchCamera };
+
+static WatchKind watchKind(IOUSBHostDevice *device)
+{
+    const StandardUSB::DeviceDescriptor *descriptor = device ? device->getDeviceDescriptor() : nullptr;
+    if (!descriptor)
+        return WatchNone;
+    if (descriptor->idVendor == VENDOR_USB_INTEL && descriptor->bDeviceClass == kUSBWirelessControllerClass)
+        return WatchBluetooth;
+    if (descriptor->idVendor == VENDOR_CAMERA && descriptor->idProduct == PRODUCT_CAMERA)
+        return WatchCamera;
+    return WatchNone;
+}
+
+static void listOpeners(IOUSBHostDevice *device, char *out, size_t outSize)
+{
+    size_t used = 0;
+    out[0] = '\0';
+    OSIterator *children = device->getChildIterator(gIOServicePlane);
+    if (children) {
+        OSObject *child;
+        while ((child = children->getNextObject()) != nullptr) {
+            IOService *client = OSDynamicCast(IOService, child);
+            if (!client || !device->isOpen(client))
+                continue;
+            const char *cls = client->getMetaClass() ? client->getMetaClass()->getClassName() : "?";
+            const char *name = client->getName();
+            int n = snprintf(out + used, outSize - used, "%s%s (%s)", used ? ", " : "", name ? name : "?", cls);
+            if (n < 0 || static_cast<size_t>(n) >= outSize - used)
+                break;
+            used += static_cast<size_t>(n);
+        }
+        children->release();
+    }
+    if (used == 0)
+        snprintf(out, outSize, "none");
+}
+
+static void openersWorker(thread_call_param_t, thread_call_param_t)
+{
+    openersScheduled = false;
+    IOUSBHostDevice *bt = nullptr, *cam = nullptr;
+    IOLockLock(watchLock);
+    if (watchBT) { bt = watchBT; bt->retain(); }
+    if (watchCam) { cam = watchCam; cam->retain(); }
+    IOLockUnlock(watchLock);
+
+    if (bt) { listOpeners(bt, diag.btOpeners, sizeof(diag.btOpeners)); bt->release(); }
+    if (cam) { listOpeners(cam, diag.camOpeners, sizeof(diag.camOpeners)); cam->release(); }
+    publishDiag();
+}
+
+// Remember the device (Bluetooth or camera) and schedule an openers check, at most once a second.
+static void watchDevice(IOUSBHostDevice *device)
+{
+    if (!watchLock || !openersCall)
+        return;
+    WatchKind kind = watchKind(device);
+    if (kind == WatchNone)
+        return;
+    IOLockLock(watchLock);
+    IOUSBHostDevice **slot = kind == WatchBluetooth ? &watchBT : &watchCam;
+    if (*slot != device) {
+        if (*slot)
+            (*slot)->release();
+        device->retain();
+        *slot = device;
+    }
+    IOLockUnlock(watchLock);
+    if (!openersScheduled) {
+        openersScheduled = true;
+        uint64_t deadline;
+        clock_interval_to_deadline(1, kSecondScale, &deadline);
+        thread_call_enter_delayed(openersCall, deadline);
     }
 }
 
@@ -336,6 +445,9 @@ void IntelBTIdlePlugin::init()
         skip("disabled by ibtidle=0");
         return;
     }
+    watchLock = IOLockAlloc();
+    openersCall = thread_call_allocate(openersWorker, nullptr);
+
     if (checkKernelArgument("-ibtidlenocam")) {
         cameraIdle = false;
         snprintf(diag.camLastResult, sizeof(diag.camLastResult), "disabled by -ibtidlenocam");
@@ -385,7 +497,42 @@ void IntelBTIdlePlugin::processKext(KernelPatcher &patcher, size_t index, mach_v
             patcher.clearError();
         }
     }
+    // Diagnostics only. Routed separately, so a missing symbol never affects the hooks above.
+    KernelPatcher::RouteRequest updateRequest {
+        "__ZN15IOUSBHostDevice21updateIdlePolicyGatedEv",
+        newUpdateIdlePolicyGated,
+        orgUpdateIdlePolicyGated
+    };
+    patcher.routeMultiple(index, &updateRequest, 1, address, size);
+    diag.updateRouteError = static_cast<int>(patcher.getError());
+    if (patcher.getError() == KernelPatcher::Error::NoError) {
+        diag.updateHookRouted = true;
+    } else {
+        SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", updateRequest.symbol, patcher.getError());
+        patcher.clearError();
+    }
     publishDiag();
+}
+
+IOReturn IntelBTIdlePlugin::newUpdateIdlePolicyGated(void *that)
+{
+    IOReturn ret = FunctionCast(newUpdateIdlePolicyGated, callbackIBTIdle->orgUpdateIdlePolicyGated)(that);
+    IOUSBHostDevice *device = OSDynamicCast(IOUSBHostDevice, static_cast<OSObject *>(that));
+    switch (watchKind(device)) {
+        case WatchBluetooth:
+            diag.btIdleUpdates++;
+            diag.btIdleLastRet = ret;
+            watchDevice(device);
+            break;
+        case WatchCamera:
+            diag.camIdleUpdates++;
+            diag.camIdleLastRet = ret;
+            watchDevice(device);
+            break;
+        default:
+            break;
+    }
+    return ret;
 }
 
 IOReturn IntelBTIdlePlugin::newIdleAssertion(void *that, IOService *forService, int assertion)
@@ -456,6 +603,7 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
     const StandardUSB::DeviceDescriptor *deviceDescriptor = device->getDeviceDescriptor();
     if (!deviceDescriptor)
         return;
+    watchDevice(device);
     if (cameraIdle && deviceDescriptor->idVendor == VENDOR_CAMERA && deviceDescriptor->idProduct == PRODUCT_CAMERA) {
         cameraPipeOpened(interface, pipe, address);
         return;

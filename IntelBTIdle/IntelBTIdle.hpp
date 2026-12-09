@@ -29,9 +29,11 @@ private:
     static void *newCopyPipe(void *that, uint8_t address);
     static void enableIdlePolicy(IOService *service, void *pipe, uint8_t address);
     static IOReturn newIdleAssertion(void *that, IOService *forService, int assertion);
+    static IOReturn newUpdateIdlePolicyGated(void *that);
 
     mach_vm_address_t orgCopyPipe {};
     mach_vm_address_t orgIdleAssertion {};
+    mach_vm_address_t orgUpdateIdlePolicyGated {};
 };
 
 // Test driver (1.3.0): claims interface 0 of the Goodix fingerprint reader (27c6:5125), which has no driver and no

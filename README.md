@@ -58,6 +58,10 @@ Avoid very short timeouts. PR #3 reports that at 50 ms the controller suspended 
 
 The internal HD Camera (`3277:0003`) also gets the idle policy, on all of its interfaces, as soon as any of its pipes is opened. UVCAssistant opens the status pipe at boot, so this happens right after boot. Before 1.4.1, the video interface only got its policy once the camera had been used. Apple's UVCAssistant keeps them open even when no app uses the camera, so the policy counts. Its status interrupt IN pipe (`0x83`) also gets a pipe policy, so a waiting read there doesn't keep it awake. The camera has no remote wakeup, so status messages sent while it's suspended arrive once it resumes. Starting video always begins with requests from the Mac, which wake it first. The isochronous video pipe never gets a policy. `-ibtidlenocam` turns this off.
 
+## Idle diagnostics (1.5.0)
+
+These change no behaviour. IntelBTIdle routes `IOUSBHostDevice::updateIdlePolicyGated`, the device's own "recalculate idle" function, and counts how often it runs for the Bluetooth and camera devices, and what it returns. It also lists which attached clients have each device open, checked with `isOpen()` from a separate thread at most once a second.
+
 ## Goodix test driver (1.3.0)
 
 A test, not a feature. It claims interface 0 of the Goodix fingerprint reader (`27c6:5125`), which has no driver and no traffic, opens it and gives it the same idle policy. If even that device never suspends, devices on this USB controller can't idle-suspend under macOS at all.
@@ -106,6 +110,10 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `CamInterfacePolicySet` | how often a camera interface's policy was set (2 right after boot is expected) |
 | `CamPipeOpens83` / `CamPipeOpensOther` / `CamPipePolicySet` | camera pipe opens (status pipe / other), and status-pipe policies set |
 | `CamLastResult` | the last camera policy change and its return code |
+| `UpdateHookRouted` / `UpdateRouteError` | whether `updateIdlePolicyGated` was hooked (1.5.0) |
+| `BTIdleUpdates` / `BTIdleLastRet` | how often the Bluetooth device recalculated its idle policy, and the last return code |
+| `CamIdleUpdates` / `CamIdleLastRet` | the same for the camera |
+| `BTDeviceOpeners` / `CamDeviceOpeners` | attached clients that have the whole device open: name (class) |
 | `FwPMSkipReason` | `none (detached)`, or why it wasn't done (`IntelBluetoothFirmware not found`, `disabled by -ibtidlenopm`, ...) |
 
 ## Credits and license
