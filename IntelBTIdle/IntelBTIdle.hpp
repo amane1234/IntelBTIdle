@@ -31,10 +31,12 @@ private:
     static void enableIdlePolicy(IOService *service, void *pipe, uint8_t address);
     static IOReturn newIdleAssertion(void *that, IOService *forService, int assertion);
     static IOReturn newUpdateIdlePolicyGated(void *that);
+    static bool newInterfaceOpen(void *that, IOService *forClient, IOOptionBits options, void *arg);
 
     mach_vm_address_t orgCopyPipe {};
     mach_vm_address_t orgIdleAssertion {};
     mach_vm_address_t orgUpdateIdlePolicyGated {};
+    mach_vm_address_t orgInterfaceOpen {};
 };
 
 // Test driver (1.3.0): claims interface 0 of the Goodix fingerprint reader (27c6:5125), which has no driver and no
@@ -53,10 +55,11 @@ private:
     IOUSBHostInterface *interface {nullptr};
 };
 
-// Bluetooth interface opener (1.6.0, matching fixed in 1.6.1): bluetoothd opens the whole Bluetooth device and never opens its interfaces.
-// IOUSBHostFamily ignores the idle policy of interfaces that no driver has opened, so the device never idles. This
-// driver opens each Intel Bluetooth interface once the firmware is loaded, sets the idle policy, and closes it again
-// as soon as anyone else asks for it. On by default; -ibtidlenobtopen turns it off.
+// Bluetooth interface opener (1.7.0): bluetoothd opens both Bluetooth interfaces while Bluetooth is on and closes them
+// when it is off. IOUSBHostFamily ignores the idle policy of interfaces nobody has open, so with Bluetooth off the
+// device never idles. This driver opens each Intel Bluetooth interface only while nobody else has it, sets the idle
+// policy, and hands it over (closes it) the moment any other client calls IOUSBHostInterface::open on it.
+// On by default; -ibtidlenobtopen turns it off.
 class IntelBTIdleBTInterface : public IOService {
     OSDeclareDefaultStructors(IntelBTIdleBTInterface)
 
@@ -67,17 +70,26 @@ public:
     bool willTerminate(IOService *provider, IOOptionBits options) override;
     IOReturn message(UInt32 type, IOService *provider, void *argument) override;
 
+    // Called from the IOUSBHostInterface::open route before any open: closes this driver's session if it holds iface.
+    static void handOver(IOUSBHostInterface *iface, IOService *client);
+
 private:
+    static constexpr uint32_t kPollSeconds = 5;
     static void tryOpenThunk(thread_call_param_t self, thread_call_param_t);
     void tryOpen();
+    void yieldTo(IOService *client);
     void schedule(uint32_t seconds);
     void closeInterface();
+    void publishState(const char *state);
 
     IOUSBHostInterface *interface {nullptr};
     thread_call_t retryCall {nullptr};
-    IOLock *lock {nullptr};
+    IOLock *lock {nullptr};      // protects terminating
+    IOLock *opLock {nullptr};    // serialises open/close of the interface
     bool terminating {false};
     uint32_t tries {0};
+    uint32_t freePolls {0};
+    unsigned number {0xFF};
 };
 
 #endif /* IntelBTIdle_hpp */
