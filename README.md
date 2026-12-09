@@ -56,7 +56,7 @@ Avoid very short timeouts. PR #3 reports that at 50 ms the controller suspended 
 
 ## Internal camera (1.4.0)
 
-The internal HD Camera (`3277:0003`) also gets the idle policy, on both of its interfaces. Apple's UVCAssistant keeps them open even when no app uses the camera, so the policy counts. Its status interrupt IN pipe (`0x83`) also gets a pipe policy, so a waiting read there doesn't keep it awake. The camera has no remote wakeup, so status messages sent while it's suspended arrive once it resumes. Starting video always begins with requests from the Mac, which wake it first. The isochronous video pipe never gets a policy. `-ibtidlenocam` turns this off.
+The internal HD Camera (`3277:0003`) also gets the idle policy, on all of its interfaces, as soon as any of its pipes is opened. UVCAssistant opens the status pipe at boot, so this happens right after boot. Before 1.4.1, the video interface only got its policy once the camera had been used. Apple's UVCAssistant keeps them open even when no app uses the camera, so the policy counts. Its status interrupt IN pipe (`0x83`) also gets a pipe policy, so a waiting read there doesn't keep it awake. The camera has no remote wakeup, so status messages sent while it's suspended arrive once it resumes. Starting video always begins with requests from the Mac, which wake it first. The isochronous video pipe never gets a policy. `-ibtidlenocam` turns this off.
 
 ## Goodix test driver (1.3.0)
 
@@ -103,7 +103,7 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `IdleAssertCalls` | idle assertions made on the Intel Bluetooth device |
 | `IdleAssertSwallowed` | how many of them were swallowed (inhibits plus their matching permits) |
 | `LastIdleAssertion` | the last one: caller class, inhibit or permit, passed or swallowed |
-| `CamInterfacesSeen` / `CamInterfacePolicySet` | camera interfaces seen, and how often their policy was set |
+| `CamInterfacePolicySet` | how often a camera interface's policy was set (2 right after boot is expected) |
 | `CamPipeOpens83` / `CamPipeOpensOther` / `CamPipePolicySet` | camera pipe opens (status pipe / other), and status-pipe policies set |
 | `CamLastResult` | the last camera policy change and its return code |
 | `FwPMSkipReason` | `none (detached)`, or why it wasn't done (`IntelBluetoothFirmware not found`, `disabled by -ibtidlenopm`, ...) |
