@@ -13,7 +13,7 @@ Everything is on by default. No boot-args are needed.
 
 - **Sets the idle policy.** Once IntelBluetoothFirmware has loaded the firmware, IntelBTIdle sets a 2 s idle policy on the Bluetooth interfaces and on the two IN pipes that always have a read waiting (HCI events `0x81`, ACL data `0x82`). The controller then suspends when idle and wakes itself by remote wakeup when it has data. This logic comes from [IntelBTPatcher PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3) (rodgod-rr).
 - **Keeps the policy counting with Bluetooth off.** When Bluetooth is turned off, `bluetoothd` closes the Bluetooth interfaces, and macOS ignores the idle policy of interfaces nobody has open. IntelBTIdle opens them while they're free and hands them back the instant anything else opens them, so `bluetoothd` always gets them first.
-- **Cameras (optional, per device).** For cameras listed in Info.plist: idle policy on all of their interfaces, plus on their status (interrupt IN) pipe. Video pipes are left alone.
+- **Cameras (optional, per device).** For the camera(s) set in Info.plist (default: the MateBook 16's): idle policy on all of their interfaces, plus on their status (interrupt IN) pipe. Video pipes are left alone.
 
 It patches three functions in Apple's IOUSBHostFamily (`IOUSBHostInterface::copyPipe`, `open`, `close`) and nothing else. It doesn't touch any other kext's driver, and nothing in Bluetooth or HCI code.
 
@@ -69,17 +69,16 @@ ioreg -rc AppleUSBXHCIPCI -w0 -d1 | grep -oE '^\+-o XHC[0-9]|"kPowerStateSuspend
 ```
 Find the port the Bluetooth controller is on (`ioreg -rn "Bluetooth USB Host Controller" -w0 -d1` shows its location). Its `kPowerStateSuspended` time, and its USB controller's, should grow by nearly the full minute. Empty ports always count up, so they don't prove anything.
 
-## Adding your camera
+## Your camera
 
-Many laptop webcams stay awake permanently on macOS too. If yours is a USB camera, you can try IntelBTIdle on it:
+IntelBTIdle's Info.plist has one camera entry, `IntelBTIdleCamera-1`, set by default to the Huawei MateBook 16's HD Camera (`3277:0003`). **MateBook 16 owners don't need to change anything.** On any other machine that entry matches nothing and does nothing, until you put your own camera's IDs in:
 
-1. **Find its IDs:** `system_profiler SPUSBDataType` (or System Information → USB) shows its Vendor ID and Product ID, e.g. `0x3277` / `0x0003`.
-2. **Open `IntelBTIdle.kext/Contents/Info.plist`** in ProperTree or another plist editor. Under `IOKitPersonalities`, duplicate the `IntelBTIdleCamera-MateBook16` entry and give the copy a new name, e.g. `IntelBTIdleCamera-MyLaptop`.
-3. **In the copy, set `idVendor` and `idProduct` to your camera's IDs in decimal** (`0x3277` = 12919, `0x0003` = 3). Leave the other keys as they are.
-4. **Reboot.** `CamDevicesMarked` in the diagnostics should be 1 or more, and the camera's port should start gaining suspended time while no app uses it.
-5. **Test video** (Photo Booth, FaceTime) a few times, including after sleep. Not every camera handles suspend well; if yours misbehaves, remove the entry.
+1. **Find your camera's IDs:** `system_profiler SPUSBDataType` (or System Information → USB) shows its Vendor ID and Product ID, e.g. `0x3277` / `0x0003`.
+2. **Open `IntelBTIdle.kext/Contents/Info.plist`** in ProperTree or another plist editor. Under `IOKitPersonalities` → `IntelBTIdleCamera-1`, change `idVendor` and `idProduct` to your camera's IDs **in decimal** (`0x3277` = 12919, `0x0003` = 3). Leave the other keys as they are.
+3. **Reboot.** `CamDevicesMarked` in the diagnostics should be 1 or more, and the camera's port should start gaining suspended time while no app uses it.
+4. **Test video** (Photo Booth, FaceTime) a few times, including after sleep. Not every camera handles suspend well; if yours misbehaves, put the old values back or use `-ibtidlenocam`.
 
-`-ibtidlenocam` turns all camera handling off.
+More than one camera? Duplicate the entry (`IntelBTIdleCamera-2`, …) with the other IDs. Remember to redo your edit after updating the kext.
 
 ## Boot-args
 
