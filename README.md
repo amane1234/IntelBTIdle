@@ -1,135 +1,127 @@
 # IntelBTIdle
 
-USB idle suspend for Intel USB Bluetooth controllers on macOS (Monterey to Tahoe), as a standalone [Lilu](https://github.com/acidanthera/Lilu) plugin. It also handles the internal HD Camera of the Huawei MateBook 16 (`3277:0003`).
+USB idle suspend for **Intel USB Bluetooth** on Hackintosh (macOS Monterey to Tahoe), as a [Lilu](https://github.com/acidanthera/Lilu) plugin. It can also idle-suspend USB cameras you list in its Info.plist.
 
-macOS never sets an idle policy on USB Bluetooth, because real Macs use UART/PCIe Bluetooth, so the controller's USB port never suspends. IntelBTIdle sets that policy and removes the two other things that keep the controller awake. With Bluetooth **off**, the controller and its USB controller suspend almost all of the time. With Bluetooth **on**, macOS's constant scanning for nearby devices (Continuity) keeps it mostly awake; that's expected (see [Limits](#limits)).
+Real Macs use UART/PCIe Bluetooth, so macOS never lets a USB Bluetooth controller suspend. Its USB port, and often the whole USB controller it sits on, stays awake all the time. IntelBTIdle fixes that:
 
-It contains **only** the idle-policy part of [IntelBTPatcher](https://github.com/lshbluesky/IntelBluetoothFirmware) ([PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3) by rodgod-rr), plus the pieces below. That makes it usable next to kexts that replace IntelBTPatcher's other hooks, such as BTLEAdvFixup from [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm).
+- **Bluetooth off:** the controller suspends nearly 100% of the time.
+- **Bluetooth on:** it suspends whenever the radio is quiet long enough, which on macOS is rare (see [Limits](#limits)).
 
-Everything is on by default. No boot-args are needed; the ones below only turn parts off.
+Everything is on by default. No boot-args are needed.
 
-## How it works
+## What it does
 
-IntelBTIdle routes three functions in IOUSBHostFamily, and nothing in Bluetooth or HCI code:
+- **Sets the idle policy.** Once IntelBluetoothFirmware has loaded the firmware, IntelBTIdle sets a 2 s idle policy on the Bluetooth interfaces and on the two IN pipes that always have a read waiting (HCI events `0x81`, ACL data `0x82`). The controller then suspends when idle and wakes itself by remote wakeup when it has data. This logic comes from [IntelBTPatcher PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3) (rodgod-rr).
+- **Keeps the policy counting with Bluetooth off.** When Bluetooth is turned off, `bluetoothd` closes the Bluetooth interfaces, and macOS ignores the idle policy of interfaces nobody has open. IntelBTIdle opens them while they're free and hands them back the instant anything else opens them, so `bluetoothd` always gets them first.
+- **Cameras (optional, per device).** For cameras listed in Info.plist: idle policy on all of their interfaces, plus on their status (interrupt IN) pipe. Video pipes are left alone.
 
-| Route | What it's for |
-|---|---|
-| `IOUSBHostInterface::copyPipe` | sets the idle policies when a pipe is opened |
-| `IOUSBHostInterface::open` | hands a Bluetooth interface over when another client opens it |
-| `IOUSBHostInterface::close` | notices when another client closes a Bluetooth interface |
+It patches three functions in Apple's IOUSBHostFamily (`IOUSBHostInterface::copyPipe`, `open`, `close`) and nothing else. It doesn't touch any other kext's driver, and nothing in Bluetooth or HCI code.
 
-### 1. Idle policy
+## What it doesn't do
 
-When a pipe is opened on an Intel Bluetooth device (vendor `0x8087`, device class `0xE0`) after IntelBluetoothFirmware has loaded the firmware (`FirmwareLoaded = true` on the device), IntelBTIdle sets the idle policy on the interface. It also sets it on the HCI event (`0x81`) and ACL data (`0x82`) IN pipes of interface 0, which always have a read waiting. A policy is only set when it differs, because the Bluetooth stack opens pipes very often. The controller wakes itself by remote wakeup when it has data. Pipes opened during the firmware download are left alone.
-
-### 2. IntelBluetoothFirmware power-tree detach
-
-This is a workaround that acts on another driver.
-
-IntelBluetoothFirmware joins the Bluetooth device's power tree and stays in its "off" power state, whose input requirement doesn't include `kIOPMLowPower`. According to `IOUSBHostFamily.h`, that alone disables idle suspend for the whole device. The driver's `setPowerState` does nothing, so it doesn't actually manage power. Once the firmware is loaded, IntelBTIdle calls `PMstop()` on it, once per driver instance and from a separate thread. A later `PMstop()` from the driver's own `stop()` is ignored by IOService. After sleep or a reset, the new driver instance is handled again.
-
-`-ibtidlenopm` skips this step.
-
-### 3. Bluetooth interface holder
-
-While Bluetooth is on, `bluetoothd` has both Bluetooth interfaces open (`AppleUSBHostInterfaceUserClient`), so the idle policy counts. When Bluetooth is turned off, `bluetoothd` closes them. IOUSBHostFamily ignores the idle policy of interfaces nobody has open, so without help the device would never suspend with Bluetooth off.
-
-IntelBTIdle attaches a small driver (`IntelBTIdleBTInterface`) to each Intel Bluetooth interface. It matches the standard Bluetooth interface class (`0xE0`, subclass 1, protocol 1) and declines any device whose vendor isn't Intel.
-
-- **Taking an interface:** once the firmware is loaded, the driver opens an interface only after finding it free in two checks 5 s apart, and sets the idle policy.
-- **Handing it over:** when any other client opens an interface the driver holds (normally `bluetoothd`, when Bluetooth is turned on), the open route closes the driver's session first, so the other open succeeds. If the open route can't be installed, the driver doesn't run at all, so it can never lock `bluetoothd` out.
-- **Taking it back:** when another client closes an interface, the close route schedules a check 5 s later. There's also a safety check every 60 s. If the close route can't be installed, the driver falls back to checking every 5 s.
-
-`-ibtidlenobtopen` turns the holder off.
-
-### Internal camera
-
-The internal HD Camera (`3277:0003`) gets the same idle policy on all of its interfaces as soon as any of its pipes is opened. Apple's UVCAssistant opens the status pipe at boot and keeps the interfaces open even when no app uses the camera, so the policy counts from boot. Its status interrupt IN pipe (`0x83`) also gets a pipe policy, so a waiting read there doesn't keep it awake. The camera has no remote wakeup, so status messages sent while it's suspended arrive once it resumes. Starting video always begins with requests from the Mac, which wake it first. The isochronous video pipe never gets a policy.
-
-`-ibtidlenocam` turns this off.
+- It doesn't load firmware or make Bluetooth work. That's IntelBluetoothFirmware's job.
+- It doesn't change AirDrop, Handoff, Continuity or scanning behaviour.
+- It doesn't depend on USB port or controller names, the USB map or SMBIOS. It finds devices by vendor/product ID and class.
+- It doesn't help non-Intel Bluetooth.
 
 ## Requirements
 
 - Lilu
 - [lshbluesky/IntelBluetoothFirmware](https://github.com/lshbluesky/IntelBluetoothFirmware) **2.5.4 or newer**
-- **Do not** load it together with an IntelBTPatcher that already includes PR #3; they would both set the same policy. BTLEAdvFixup is fine.
+- Intel USB Bluetooth (vendor `8087`)
 
 In OpenCore, add it under Kernel → Add **after** Lilu and IntelBluetoothFirmware.
 
-IntelBTIdle doesn't depend on USB port or controller names, a location ID or a USB map. It finds devices by vendor/product ID and class, so remapping USB doesn't affect it.
+**Compatibility:**
 
-## Boot-args
-
-| Boot-arg | Effect |
+| Kext | |
 |---|---|
-| `ibtidle=<ms>` | Idle timeout in milliseconds. Default `2000`. `ibtidle=0` disables everything. |
-| `-ibtidlenobtopen` | Doesn't hold the Bluetooth interfaces while Bluetooth is off. |
-| `-ibtidlenocam` | Leaves the internal camera alone. |
-| `-ibtidlenopm` | Doesn't take IntelBluetoothFirmware out of the power tree. |
-| `-ibtidleoff` | Disables the plugin (Lilu standard). |
-| `-ibtidledbg` | Debug logging (DEBUG build). |
-| `-ibtidlebeta` | Allows loading on macOS newer than Tahoe. |
-
-Avoid very short timeouts. PR #3 reports that at 50 ms the controller suspended hundreds of times per minute, and after about 1000 cycles its firmware stopped requesting remote wakeup.
+| BTLEAdvFixup ([ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)) | ✅ works together (this is the main reason IntelBTIdle exists) |
+| BlueToolFixup | ✅ works together |
+| IntelBTPatcher **with PR #3** | ❌ don't combine: both set the same policies. Use one or the other. |
+| Bluesnooze (turns Bluetooth off for sleep) | ✅ works well with it |
 
 ## Limits
 
-With Bluetooth on, macOS constantly runs a passive scan for nearby devices (Continuity: AirDrop, Handoff, Find My), restarting it every few seconds. In a measured 60 s with nothing connected, the controller sent about 4.5 events a second, mostly broadcasts from about 20 nearby devices. The longest quiet gap was under 3 s. The controller needs about 4 s of silence to suspend (2 s for the event pipe to count as idle, then the 2 s idle wait), so with Bluetooth on it stays mostly awake. Duplicate filtering would roughly halve the traffic but still leave no 4 s gaps. Windows suspends Bluetooth while it's on because its stack doesn't scan constantly.
+With Bluetooth on, macOS constantly scans for nearby devices (Continuity: AirDrop, Handoff, Find My). In a measured minute with nothing connected, the controller sent about 4.5 events a second, mostly broadcasts from ~20 nearby devices, and never stayed quiet long enough to suspend: it needs about 4 s of silence. So **with Bluetooth on, expect it to stay mostly awake.** That's macOS's behaviour; Windows suspends it because its Bluetooth stack doesn't scan constantly. Turning Bluetooth off, or letting Bluesnooze do it at sleep, gives the full saving.
 
-With Bluetooth off, there's no traffic and the controller suspends nearly 100% of the time. Tools like Bluesnooze, which turn Bluetooth off during sleep, work well with the interface holder.
+## Tested hardware
+
+| Device | ID | macOS | Result |
+|---|---|---|---|
+| Intel Bluetooth (AX210 family), Huawei MateBook 16 (Ryzen 7 5800H) | `8087:0032` | Tahoe 26 | Bluetooth off: ~99% suspended. Bluetooth on toggling, sleep/wake, cold boot, mouse, headset mic: all fine. |
+| HD Camera, Huawei MateBook 16 | `3277:0003` | Tahoe 26 | 97–99% suspended when unused; video works. |
+
+Tested on one machine so far. Reports for other controllers and cameras (working or not) are very welcome. Please open an issue with your IDs and the output of the checks below.
 
 ## Checking that it works
 
 ```bash
-# State of the Bluetooth interfaces and the handover
-ioreg -rc IOResources -w0 -d1 | grep -oE '"(OpenHookRouted|CloseHookRouted|BTInterfaceOtherOpens|BTInterfaceOtherCloses|BTInterfacesOpened|BTInterfaceYielded)"=[^,}]+|"BTInterface(0|1|Last)"="[^"]*"'
+# The routes are in place and the Bluetooth interfaces are handled
+ioreg -rc IOResources -w0 -d1 | grep -oE '"(Version|HookRouted|OpenHookRouted|CloseHookRouted|BTInterfacesOpened|BTInterfaceYielded)"=[^,}]+|"BTInterface(0|1)"="[^"]*"'
+```
+`HookRouted`, `OpenHookRouted` and `CloseHookRouted` should all be `Yes`. With Bluetooth off, `BTInterface0`/`BTInterface1` should say "held by IntelBTIdle" within ~15 s. With Bluetooth on, they should say "open by bluetoothd".
 
-# Suspended time per USB port and controller (run twice, a minute apart, and compare)
+```bash
+# Suspended time of each USB port and controller. Run twice, a minute apart, with Bluetooth off.
 ioreg -rc AppleUSBHostPort -w0 -d1 | grep -E '^\+-o|kPowerStateSuspended'
 ioreg -rc AppleUSBXHCIPCI -w0 -d1 | grep -oE '^\+-o XHC[0-9]|"kPowerStateSuspended"="[^"]*"'
 ```
+Find the port the Bluetooth controller is on (`ioreg -rn "Bluetooth USB Host Controller" -w0 -d1` shows its location). Its `kPowerStateSuspended` time, and its USB controller's, should grow by nearly the full minute. Empty ports always count up, so they don't prove anything.
+
+## Adding your camera
+
+Many laptop webcams stay awake permanently on macOS too. If yours is a USB camera, you can try IntelBTIdle on it:
+
+1. **Find its IDs:** `system_profiler SPUSBDataType` (or System Information → USB) shows its Vendor ID and Product ID, e.g. `0x3277` / `0x0003`.
+2. **Open `IntelBTIdle.kext/Contents/Info.plist`** in ProperTree or another plist editor. Under `IOKitPersonalities`, duplicate the `IntelBTIdleCamera-MateBook16` entry and give the copy a new name, e.g. `IntelBTIdleCamera-MyLaptop`.
+3. **In the copy, set `idVendor` and `idProduct` to your camera's IDs in decimal** (`0x3277` = 12919, `0x0003` = 3). Leave the other keys as they are.
+4. **Reboot.** `CamDevicesMarked` in the diagnostics should be 1 or more, and the camera's port should start gaining suspended time while no app uses it.
+5. **Test video** (Photo Booth, FaceTime) a few times, including after sleep. Not every camera handles suspend well; if yours misbehaves, remove the entry.
+
+`-ibtidlenocam` turns all camera handling off.
+
+## Boot-args
+
+None are needed. These only turn things off:
+
+| Boot-arg | Effect |
+|---|---|
+| `-ibtidlenobtopen` | Doesn't hold the Bluetooth interfaces while Bluetooth is off |
+| `-ibtidlenocam` | No camera handling |
+| `ibtidle=<ms>` | Idle timeout in milliseconds (default `2000`; `0` disables everything). Don't go much lower: PR #3 saw controllers stop requesting remote wakeup after many very short cycles. |
+| `-ibtidleoff` | Disables the plugin (Lilu standard) |
+| `-ibtidledbg` / `-ibtidlebeta` | Debug logging (DEBUG build) / allow macOS newer than Tahoe |
 
 ## Diagnostics
 
-The plugin publishes its state as an `IntelBTIdle` dictionary on IOResources (`ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'`). It doesn't depend on boot logs, and it's only rebuilt when something changes.
+The plugin publishes its state as the `IntelBTIdle` dictionary on IOResources:
+
+```bash
+ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
+```
 
 | Key | Meaning |
 |---|---|
-| `Version`, `IdleTimeoutMs` | plugin version and the timeout in use |
-| `IOUSBHostFamilySeen` | Lilu handed IOUSBHostFamily to the plugin |
-| `HookRouted` / `RouteError` | the `copyPipe` route (`RouteError` 0 = no error) |
-| `OpenHookRouted` / `OpenRouteError` | the `open` route; without it the interface holder doesn't run |
-| `CloseHookRouted` / `CloseRouteError` | the `close` route; without it the holder checks every 5 s |
-| `PolicyApplied` | how many times a Bluetooth idle policy was set |
-| `InterfaceFoundZero` / `PipeFoundZero` | policies found reset to 0 before being set again (a few after each Bluetooth start or wake are normal; a steadily rising count means something keeps resetting them) |
-| `LastResult` | the last Bluetooth policy change and its return codes |
-| `FwPMDetached` / `FwPMSkipReason` | IntelBluetoothFirmware instances taken out of the power tree, and the result or the reason it wasn't done |
-| `CamInterfacePolicySet` / `CamPipePolicySet` / `CamLastResult` | camera policies set, and the last change |
-| `BTInterface0` / `BTInterface1` | who has each Bluetooth interface open (`held by IntelBTIdle`, `open by bluetoothd (…)`, `free`, `handed over`) and its current idle policy |
-| `BTInterfaceLast` | the holder's last event |
-| `BTInterfaceProbes` | Bluetooth interfaces offered to the holder (Intel or not). 0 means it never matched. |
-| `BTInterfacesOpened` / `BTInterfaceYielded` | interfaces the holder opened, and how often it handed one over |
-| `BTInterfaceOtherOpens` / `BTInterfaceOtherCloses` | opens and closes of a Bluetooth interface by other clients, seen by the routes |
+| `Version`, `IdleTimeoutMs` | version and timeout in use |
+| `HookRouted`, `OpenHookRouted`, `CloseHookRouted` (+ `…RouteError`) | whether each of the three routes is in place (`RouteError` 0 = fine). Without `open`, the interface holder doesn't run. Without `close`, it checks every 5 s instead. |
+| `PolicyApplied`, `LastResult` | Bluetooth idle policies set, and the last change |
+| `InterfaceFoundZero`, `PipeFoundZero` | policies found reset to 0 (a few after each Bluetooth start or wake are normal) |
+| `BTInterface0`, `BTInterface1` | who has each Bluetooth interface open, and its current idle policy |
+| `BTInterfacesOpened`, `BTInterfaceYielded`, `BTInterfaceLast` | interfaces the holder opened, handed back, and its last event |
+| `BTInterfaceProbes` | Bluetooth interfaces offered to the holder; 0 means it never matched |
+| `BTInterfaceOtherOpens`, `BTInterfaceOtherCloses` | opens/closes of Bluetooth interfaces by other clients |
+| `CamDevicesMarked`, `CamInterfacePolicySet`, `CamPipePolicySet`, `CamLastResult` | cameras recognised from Info.plist, policies set, last change |
 
-## History
+## Background
 
-| Version | Change |
-|---|---|
-| 1.0.x | Idle policy on the Bluetooth interfaces and the `0x81`/`0x82` pipes; diagnostics dictionary |
-| 1.1.0 | IntelBluetoothFirmware power-tree detach |
-| 1.2.0 | Filter for `bluetoothd`'s idle assertions (never triggered; removed in 1.8.0) |
-| 1.3.0 | Test driver holding interface 0 of the Goodix fingerprint reader (`27c6:5125`) |
-| 1.4.x | Internal camera |
-| 1.5.0 | Diagnostics-only routes (idle recalculation counter, device-opener list; removed in 1.8.0) |
-| 1.6.0 | First interface holder. Never matched: vendor + class isn't a matching combination IOUSBHostFamily accepts (Apple QA1076). |
-| 1.6.1 | Matched, but held the interfaces with no handover, so `bluetoothd` couldn't open them and Bluetooth didn't start. **Don't use.** |
-| 1.7.0 | Holder only takes free interfaces and hands them over on open (`open` route) |
-| 1.8.0 | `close` route instead of 5 s polling (60 s safety check). Goodix test driver removed: the fingerprint daemon now suspends the reader itself. 1.2.0 filter and 1.5.0 diagnostics routes removed. Diagnostics trimmed and only published on changes. |
+Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups that can't use IntelBTPatcher because they need BTLEAdvFixup. Measurements then showed that macOS also ignores the policy whenever `bluetoothd` closes the interfaces (Bluetooth off), hence the interface holder (1.7.0) and the open/close routes (1.7.0/1.8.0). Earlier versions also took IntelBluetoothFirmware out of the power tree and filtered `bluetoothd`'s idle assertions. Testing showed neither was needed, so both are gone. Since 1.9.0, camera support is driven by Info.plist instead of a hard-coded ID.
 
 ## Credits and license
 
 - Idle-policy logic: rodgod-rr, [lshbluesky/IntelBluetoothFirmware PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3)
 - IntelBTPatcher / IntelBluetoothFirmware: zxystd, OpenIntelWireless, lshbluesky
 - Project and CI template: acidanthera (Lilu, MacKernelSDK)
+- Written with Claude (Anthropic)
 
-GPL-3.0-only. See [LICENSE](LICENSE).
+GPL-3.0-only, because it contains code adapted from IntelBTPatcher. See [LICENSE](LICENSE).

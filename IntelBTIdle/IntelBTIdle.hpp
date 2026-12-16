@@ -2,7 +2,7 @@
 //  IntelBTIdle.hpp
 //  IntelBTIdle
 //
-//  USB idle suspend for Intel USB Bluetooth controllers (and the MateBook 16's internal camera), as a standalone
+//  USB idle suspend for Intel USB Bluetooth controllers (and USB cameras listed in Info.plist), as a standalone
 //  Lilu plugin. The idle-policy logic is taken from IntelBTPatcher (lshbluesky/IntelBluetoothFirmware PR #3 by
 //  rodgod-rr), so it can be used next to kexts that replace IntelBTPatcher's other hooks (e.g. BTLEAdvFixup).
 //
@@ -35,6 +35,15 @@ private:
     mach_vm_address_t orgCopyPipe {};
     mach_vm_address_t orgInterfaceOpen {};
     mach_vm_address_t orgInterfaceClose {};
+};
+
+// Camera marker: matched by the IntelBTIdleCamera personalities in Info.plist (one per camera, idVendor + idProduct).
+// probe() marks the device for the copyPipe hook and returns nullptr, so it never attaches.
+class IntelBTIdleCamera : public IOService {
+    OSDeclareDefaultStructors(IntelBTIdleCamera)
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
 };
 
 // Bluetooth interface holder: bluetoothd opens both Bluetooth interfaces while Bluetooth is on and closes them when it

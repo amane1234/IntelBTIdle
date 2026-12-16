@@ -5,38 +5,26 @@
 //  USB idle suspend for Intel USB Bluetooth controllers, as a standalone Lilu plugin.
 //
 //  macOS never sets an idle policy on USB Bluetooth (real Macs use UART/PCIe Bluetooth), so the controller's USB port
-//  never suspends. IntelBTIdle does three things for it:
+//  never suspends. IntelBTIdle does two things for it:
 //
 //  1. Idle policy. It routes IOUSBHostInterface::copyPipe and, once IntelBluetoothFirmware has loaded the firmware,
 //     sets an idle policy on the Bluetooth interfaces and on the HCI event (0x81) and ACL data (0x82) IN pipes of
 //     interface 0. The controller wakes itself by remote wakeup. The logic is from IntelBTPatcher,
 //     lshbluesky/IntelBluetoothFirmware PR #3 by rodgod-rr.
 //
-//  2. Firmware driver power detach. IntelBluetoothFirmware joins the device's power tree but stays in its "off" power
-//     state (0), whose input requirement does not include kIOPMLowPower. Per IOUSBHostFamily.h that alone disables idle
-//     suspend for the whole device. Its setPowerState does nothing, so once the firmware is loaded this plugin takes it
-//     out of the power tree with PMstop() (once per driver instance, from a thread call). -ibtidlenopm skips this.
+//  2. Interface holder (IntelBTIdleBTInterface). bluetoothd closes both Bluetooth interfaces when Bluetooth is turned
+//     off, and IOUSBHostFamily ignores the idle policy of interfaces nobody has open. The holder opens them while they
+//     are free and hands them over the moment anyone else opens them (routed IOUSBHostInterface::open). It notices
+//     other clients closing them through the routed IOUSBHostInterface::close. -ibtidlenobtopen turns it off.
 //
-//  3. Interface holder (IntelBTIdleBTInterface, at the end of this file). bluetoothd closes both Bluetooth interfaces
-//     when Bluetooth is turned off, and IOUSBHostFamily ignores the idle policy of interfaces nobody has open. The
-//     holder opens them while they are free and hands them over the moment anyone else opens them (routed
-//     IOUSBHostInterface::open). It notices other clients closing them through the routed IOUSBHostInterface::close.
-//     -ibtidlenobtopen turns it off.
-//
-//  Camera: the internal HD Camera (3277:0003) gets the same idle policy on all of its interfaces whenever UVCAssistant
-//  opens any of its pipes (it opens the status pipe at boot, the video pipes only while streaming, and an interface
-//  left at policy 0 keeps the device awake), plus a pipe policy on its status interrupt IN (0x83) so a pending read
-//  there doesn't keep it awake. The camera has no remote wakeup; status messages sent while it is suspended arrive after
-//  it resumes. The isochronous video pipe never gets a policy. -ibtidlenocam turns this off.
+//  Cameras: USB cameras listed in Info.plist (IntelBTIdleCamera personalities, matched by idVendor/idProduct) get the
+//  same idle policy on all of their interfaces whenever any of their pipes is opened, plus a pipe policy on their
+//  interrupt IN pipes, so a pending status read doesn't keep them awake. IntelBTIdleCamera only marks the device and
+//  never attaches. Isochronous (video) pipes never get a policy. -ibtidlenocam turns this off.
 //
 //  Boot-arg ibtidle=<ms>: idle timeout, default 2000. ibtidle=0 disables everything.
 //
-//  Diagnostics: the plugin publishes its state as the "IntelBTIdle" dictionary on IOResources, so it can be read with
-//  `ioreg -rc IOResources -w0 -d1 | grep IntelBTIdle` even when early boot logs are lost.
-//
-//  History: 1.2.0 filtered bluetoothd's idle assertions and 1.5.0 added diagnostics-only hooks; neither was needed and
-//  both were removed in 1.8.0. 1.3.0-1.7.0 also held the Goodix fingerprint reader's interface 0 as a test; the
-//  fingerprint daemon (hfpd) now suspends the reader itself, and 1.8.0 no longer touches it.
+//  Diagnostics: the plugin publishes its state as the "IntelBTIdle" dictionary on IOResources.
 //
 //  SPDX-License-Identifier: GPL-3.0-only
 //
@@ -55,10 +43,6 @@ static IntelBTIdlePlugin *callbackIBTIdle = nullptr;
 // requesting remote wakeup after many suspend cycles (PR #3), so do not go far below this.
 static uint32_t idleTimeoutMs = 2000;
 
-// Take IntelBluetoothFirmware out of the device's power tree once the firmware is loaded (see header comment).
-static bool detachFirmwarePM = true;
-static thread_call_t pmStopCall = nullptr;
-
 // Camera idle policy (see header comment).
 static bool cameraIdle = true;
 
@@ -67,9 +51,7 @@ static IOLock *btIfRegistryLock = nullptr;
 
 #define VENDOR_USB_INTEL            0x8087
 #define kUSBWirelessControllerClass 0xE0
-#define VENDOR_CAMERA               0x3277
-#define PRODUCT_CAMERA              0x0003
-#define CAMERA_STATUS_PIPE          0x83
+#define kCameraMarkProperty         "IntelBTIdleCamera"
 
 static const char *pathIOUSBHostFamily[] {
     "/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily"
@@ -100,8 +82,7 @@ static struct {
     uint32_t policyApplied {0};
     uint32_t interfaceFoundZero {0}, pipeFoundZero {0};
     char lastResult[96] {"none"};
-    uint32_t fwPMDetached {0};
-    char fwPMSkipReason[64] {"not tried yet"};
+    uint32_t camDevicesMarked {0};
     uint32_t camInterfacePolicySet {0};
     uint32_t camPipePolicySet {0};
     char camLastResult[96] {"none"};
@@ -151,8 +132,7 @@ static void publishDiag()
     setNum("InterfaceFoundZero", diag.interfaceFoundZero);
     setNum("PipeFoundZero", diag.pipeFoundZero);
     setStr("LastResult", diag.lastResult);
-    setNum("FwPMDetached", diag.fwPMDetached);
-    setStr("FwPMSkipReason", diag.fwPMSkipReason);
+    setNum("CamDevicesMarked", diag.camDevicesMarked);
     setNum("CamInterfacePolicySet", diag.camInterfacePolicySet);
     setNum("CamPipePolicySet", diag.camPipePolicySet);
     setStr("CamLastResult", diag.camLastResult);
@@ -167,67 +147,6 @@ static void publishDiag()
 
     resources->setProperty("IntelBTIdle", dict);
     dict->release();
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// IntelBluetoothFirmware power-tree detach
-// ---------------------------------------------------------------------------------------------------------------
-
-static void pmStopWorker(thread_call_param_t, thread_call_param_t param)
-{
-    IOService *firmwareDriver = static_cast<IOService *>(param);
-    if (firmwareDriver) {
-        uint32_t before = static_cast<uint32_t>(firmwareDriver->getPowerState());
-        // Runs on its own thread: PMstop() waits for the PM work loop, which must not happen inside the USB hook.
-        // A later PMstop() from the driver's own stop() is ignored by IOService, so this is safe to do once.
-        firmwareDriver->PMstop();
-        diag.fwPMDetached++;
-        snprintf(diag.fwPMSkipReason, sizeof(diag.fwPMSkipReason), "none (detached from state %u)", before);
-        SYSLOG(DRV_NAME, "detached IntelBluetoothFirmware from the power tree (it was in state %u)", before);
-        firmwareDriver->release();
-    }
-    publishDiag();
-}
-
-static void detachFirmwareDriverPM(IOUSBHostDevice *device)
-{
-    if (!detachFirmwarePM)
-        return;
-    // Once per device object. After sleep or a reset the controller re-enumerates as a new device object with a new
-    // IntelBluetoothFirmware instance, which then gets handled again.
-    if (device->getProperty("IntelBTIdleFwPMDetached"))
-        return;
-    if (!pmStopCall) {
-        snprintf(diag.fwPMSkipReason, sizeof(diag.fwPMSkipReason), "no thread call");
-        return;
-    }
-
-    IOService *firmwareDriver = nullptr;
-    OSIterator *children = device->getChildIterator(gIOServicePlane);
-    if (children) {
-        OSObject *child;
-        while ((child = children->getNextObject()) != nullptr) {
-            if (child->metaCast("IntelBluetoothFirmware")) {
-                firmwareDriver = OSDynamicCast(IOService, child);
-                break;
-            }
-        }
-    }
-    if (!firmwareDriver) {
-        OSSafeReleaseNULL(children);
-        snprintf(diag.fwPMSkipReason, sizeof(diag.fwPMSkipReason), "IntelBluetoothFirmware not found");
-        return;
-    }
-    firmwareDriver->retain();
-    OSSafeReleaseNULL(children);
-
-    device->setProperty("IntelBTIdleFwPMDetached", kOSBooleanTrue);
-    if (thread_call_enter1(pmStopCall, firmwareDriver)) {
-        // A previous request is still pending, so this one was not queued. Try again on a later pipe open.
-        device->removeProperty("IntelBTIdleFwPMDetached");
-        firmwareDriver->release();
-        snprintf(diag.fwPMSkipReason, sizeof(diag.fwPMSkipReason), "busy, will retry");
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -271,15 +190,18 @@ static void cameraPipeOpened(IOUSBHostInterface *interface, void *pipe, uint8_t 
         changed |= cameraInterfacePolicy(interface, "pipe open");
     }
 
-    // Only the status interrupt IN pipe gets a pipe policy. The video pipe is isochronous, and IOUSBHostFamily
-    // never idles isochronous pipes anyway.
-    if (address == CAMERA_STATUS_PIPE) {
-        IOUSBHostPipe *hostPipe = static_cast<IOUSBHostPipe *>(pipe);
+    // Only interrupt IN pipes (the UVC status pipe) get a pipe policy: a read is always waiting there. Video pipes
+    // are isochronous (never idled by IOUSBHostFamily anyway) or bulk, and are only busy while streaming.
+    IOUSBHostPipe *hostPipe = static_cast<IOUSBHostPipe *>(pipe);
+    const EndpointDescriptor *endpoint = hostPipe->getEndpointDescriptor();
+    bool interruptIn = endpoint && (address & 0x80) &&
+        (endpoint->bmAttributes & kEndpointDescriptorTransferType) == kEndpointDescriptorTransferTypeInterrupt;
+    if (interruptIn) {
         uint32_t before = hostPipe->IOUSBHostPipe::getIdlePolicy();
         if (before != idleTimeoutMs) {
             IOReturn ret = hostPipe->IOUSBHostPipe::setIdlePolicy(idleTimeoutMs);
-            snprintf(diag.camLastResult, sizeof(diag.camLastResult), "pipe 0x83 policy %u -> %u ms: 0x%x", before,
-                     idleTimeoutMs, ret);
+            snprintf(diag.camLastResult, sizeof(diag.camLastResult), "pipe 0x%02x policy %u -> %u ms: 0x%x", address,
+                     before, idleTimeoutMs, ret);
             if (ret == kIOReturnSuccess)
                 diag.camPipePolicySet++;
             changed = true;
@@ -288,6 +210,26 @@ static void cameraPipeOpened(IOUSBHostInterface *interface, void *pipe, uint8_t 
 
     if (changed)
         publishDiag();
+}
+
+// Matched through the IntelBTIdleCamera personalities in Info.plist (idVendor + idProduct, own match category). It
+// only marks the device for the copyPipe hook and never attaches, so it doesn't compete with Apple's drivers.
+OSDefineMetaClassAndStructors(IntelBTIdleCamera, IOService)
+
+IOService *IntelBTIdleCamera::probe(IOService *provider, SInt32 *score)
+{
+    IOUSBHostDevice *device = OSDynamicCast(IOUSBHostDevice, provider);
+    if (!device || !cameraIdle || idleTimeoutMs == 0 || checkKernelArgument("-ibtidleoff"))
+        return nullptr;
+    if (!device->getProperty(kCameraMarkProperty)) {
+        device->setProperty(kCameraMarkProperty, kOSBooleanTrue);
+        diag.camDevicesMarked++;
+        const StandardUSB::DeviceDescriptor *descriptor = device->getDeviceDescriptor();
+        snprintf(diag.camLastResult, sizeof(diag.camLastResult), "marked camera %04x:%04x",
+                 descriptor ? descriptor->idVendor : 0, descriptor ? descriptor->idProduct : 0);
+        publishDiag();
+    }
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -306,12 +248,6 @@ void IntelBTIdlePlugin::init()
         return;
     }
 
-    if (checkKernelArgument("-ibtidlenopm")) {
-        detachFirmwarePM = false;
-        snprintf(diag.fwPMSkipReason, sizeof(diag.fwPMSkipReason), "disabled by -ibtidlenopm");
-    } else {
-        pmStopCall = thread_call_allocate(pmStopWorker, nullptr);
-    }
     if (checkKernelArgument("-ibtidlenocam")) {
         cameraIdle = false;
         snprintf(diag.camLastResult, sizeof(diag.camLastResult), "disabled by -ibtidlenocam");
@@ -376,7 +312,7 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
     const StandardUSB::DeviceDescriptor *deviceDescriptor = device->getDeviceDescriptor();
     if (!deviceDescriptor)
         return;
-    if (cameraIdle && deviceDescriptor->idVendor == VENDOR_CAMERA && deviceDescriptor->idProduct == PRODUCT_CAMERA) {
+    if (cameraIdle && device->getProperty(kCameraMarkProperty)) {
         cameraPipeOpened(interface, pipe, address);
         return;
     }
@@ -388,8 +324,6 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
     OSBoolean *loaded = OSDynamicCast(OSBoolean, device->getProperty("FirmwareLoaded"));
     if (!loaded || !loaded->isTrue())
         return;
-
-    detachFirmwareDriverPM(device);
 
     const StandardUSB::InterfaceDescriptor *interfaceDescriptor = interface->getInterfaceDescriptor();
     unsigned interfaceNumber = interfaceDescriptor ? interfaceDescriptor->bInterfaceNumber : 0xFF;
