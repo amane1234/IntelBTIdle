@@ -79,7 +79,7 @@ cd IntelBTIdle
 scripts/build.sh
 ```
 
-You need Xcode (or the command line tools) and network access on the first run: it downloads MacKernelSDK and Lilu, the same steps as the CI workflow. The result is `build/Release/IntelBTIdle.kext` (plus `IntelBTIdle-custom.zip` when cameras were written). Copy the kext to `EFI/OC/Kexts/` as usual.
+You need Xcode (or the command line tools) and network access on the first run: it downloads MacKernelSDK and Lilu, the same steps as the CI workflow. The result is `build/Release/IntelBTIdle.kext` and the matching `IntelBTIdle-<version>-<config>.zip` next to it (both carry your camera IDs). Copy the kext to `EFI/OC/Kexts/` as usual.
 
 | Option | Effect |
 |---|---|

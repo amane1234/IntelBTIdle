@@ -61,6 +61,6 @@ if [ ${#cams[@]} -gt 0 ]; then
   done
   $pb -c "Delete $p:tmpcam" "$plist"
   codesign --force --sign - "$kext" # Info.plist changed after the build
-  ditto -c -k --keepParent "$kext" "build/$cfg/IntelBTIdle-custom.zip"
+  for z in build/$cfg/IntelBTIdle-*.zip; do ditto -c -k --keepParent "$kext" "$z"; done # one zip only: the original, now with the camera IDs
 fi
 echo "Done: $kext (cameras: ${cams[*]:-default})"
