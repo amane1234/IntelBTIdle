@@ -71,6 +71,8 @@ Find the port the Bluetooth controller is on (`ioreg -rn "Bluetooth USB Host Con
 
 ## Your camera
 
+**Shortcut:** `scripts/build.sh` finds the USB camera(s) on this Mac, builds the kext and writes their IDs into it (`--camera 1bcf:28c4` to give them by hand, `--no-detect` to skip). Output: `build/Release/IntelBTIdle.kext`. The manual steps below do the same by hand.
+
 IntelBTIdle's Info.plist has one camera entry, `IntelBTIdleCamera-1`, set by default to the Huawei MateBook 16's HD Camera (`3277:0003`). **MateBook 16 owners don't need to change anything.** On any other machine that entry matches nothing and does nothing, until you put your own camera's IDs in:
 
 1. **Find your camera's IDs:** `system_profiler SPUSBDataType` (or System Information → USB) shows its Vendor ID and Product ID, e.g. `0x3277` / `0x0003`.
