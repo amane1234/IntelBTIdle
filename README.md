@@ -69,9 +69,29 @@ ioreg -rc AppleUSBXHCIPCI -w0 -d1 | grep -oE '^\+-o XHC[0-9]|"kPowerStateSuspend
 ```
 Find the port the Bluetooth controller is on (`ioreg -rn "Bluetooth USB Host Controller" -w0 -d1` shows its location). Its `kPowerStateSuspended` time, and its USB controller's, should grow by nearly the full minute. Empty ports always count up, so they don't prove anything.
 
+## Building with `scripts/build.sh`
+
+Run this **on the Hackintosh itself**. It finds your USB camera(s), builds the kext and writes the camera IDs into it, so you don't edit the Info.plist by hand (see [Your camera](#your-camera) for what it replaces).
+
+```bash
+git clone https://github.com/amane1234/IntelBTIdle
+cd IntelBTIdle
+scripts/build.sh
+```
+
+You need Xcode (or the command line tools) and network access on the first run: it downloads MacKernelSDK and Lilu, the same steps as the CI workflow. The result is `build/Release/IntelBTIdle.kext` (plus `IntelBTIdle-custom.zip` when cameras were written). Copy the kext to `EFI/OC/Kexts/` as usual.
+
+| Option | Effect |
+|---|---|
+| *(none)* | Detect cameras (USB devices with a Video-class interface), build Release |
+| `--camera VID:PID` | Use these IDs instead of detecting, in hex, e.g. `--camera 1bcf:28c4`. Repeat for more cameras |
+| `--no-detect` | Keep the camera entry from the Info.plist as shipped |
+| `--debug` | Debug build instead of Release |
+
+If no camera is found it says so and keeps the default entry. Only the built kext is changed (and re-signed ad hoc); the source Info.plist is left alone, so nothing needs redoing after you update the repo. Afterwards, check `CamDevicesMarked` as described below.
+
 ## Your camera
 
-**Shortcut:** `scripts/build.sh` finds the USB camera(s) on this Mac, builds the kext and writes their IDs into it (`--camera 1bcf:28c4` to give them by hand, `--no-detect` to skip). Output: `build/Release/IntelBTIdle.kext`. The manual steps below do the same by hand.
 
 IntelBTIdle's Info.plist has one camera entry, `IntelBTIdleCamera-1`, set by default to the Huawei MateBook 16's HD Camera (`3277:0003`). **MateBook 16 owners don't need to change anything.** On any other machine that entry matches nothing and does nothing, until you put your own camera's IDs in:
 
