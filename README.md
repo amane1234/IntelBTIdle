@@ -105,7 +105,7 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `Version`, `IdleTimeoutMs` | version and timeout in use |
 | `HookRouted`, `OpenHookRouted`, `CloseHookRouted` (+ `…RouteError`) | whether each of the three routes is in place (`RouteError` 0 = fine). Without `open`, the interface holder doesn't run. Without `close`, it checks every 5 s instead. |
 | `PolicyApplied`, `LastResult` | Bluetooth idle policies set, and the last change |
-| `InterfaceFoundZero`, `PipeFoundZero` | policies found reset to 0 (a few after each Bluetooth start or wake are normal) |
+| `InterfaceFoundZero`, `PipeFoundZero` | policies found reset to 0 (a few after each Bluetooth start or wake are normal). With Bluetooth off, the holder puts a reset interface policy back at its next check. |
 | `BTInterface0`, `BTInterface1` | who has each Bluetooth interface open, and its current idle policy |
 | `BTInterfacesOpened`, `BTInterfaceYielded`, `BTInterfaceLast` | interfaces the holder opened, handed back, and its last event |
 | `BTInterfaceProbes` | Bluetooth interfaces offered to the holder; 0 means it never matched |
@@ -114,7 +114,7 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 
 ## Background
 
-Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups that can't use IntelBTPatcher because they need BTLEAdvFixup. Measurements then showed that macOS also ignores the policy whenever `bluetoothd` closes the interfaces (Bluetooth off), hence the interface holder (1.7.0) and the open/close routes (1.7.0/1.8.0). Earlier versions also took IntelBluetoothFirmware out of the power tree and filtered `bluetoothd`'s idle assertions. Testing showed neither was needed, so both are gone. Since 1.9.0, camera support is driven by Info.plist instead of a hard-coded ID.
+Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups that can't use IntelBTPatcher because they need BTLEAdvFixup. Measurements then showed that macOS also ignores the policy whenever `bluetoothd` closes the interfaces (Bluetooth off), hence the interface holder (1.7.0) and the open/close routes (1.7.0/1.8.0). Earlier versions also took IntelBluetoothFirmware out of the power tree and filtered `bluetoothd`'s idle assertions. Testing showed neither was needed, so both are gone. Since 1.9.0, camera support is driven by Info.plist instead of a hard-coded ID. 1.9.1 fixes a possible deadlock when another client seizes a held interface, makes the diagnostics thread-safe, restores the holder's idle policy after it is reset (for example on wake), and gives the holder its own match category so it never competes with other interface drivers.
 
 ## Credits and license
 
